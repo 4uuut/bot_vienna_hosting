@@ -1,0 +1,3822 @@
+import crypto from 'node:crypto';
+import {
+  ActionRowBuilder,
+  AttachmentBuilder,
+  ButtonBuilder,
+  ButtonStyle,
+  ChannelSelectMenuBuilder,
+  ChannelType,
+  ContainerBuilder,
+  EmbedBuilder,
+  MediaGalleryBuilder,
+  MessageFlags,
+  ModalBuilder,
+  PermissionFlagsBits,
+  RoleSelectMenuBuilder,
+  SectionBuilder,
+  SeparatorBuilder,
+  SeparatorSpacingSize,
+  StringSelectMenuBuilder,
+  TextDisplayBuilder,
+  TextInputBuilder,
+  TextInputStyle,
+  ThumbnailBuilder,
+} from 'discord.js';
+import type {
+  ButtonInteraction,
+  ChannelSelectMenuInteraction,
+  ChatInputCommandInteraction,
+  Client,
+  Guild,
+  GuildMember,
+  Interaction,
+  Message,
+  ModalSubmitInteraction,
+  RoleSelectMenuInteraction,
+  StringSelectMenuInteraction,
+  TextBasedChannel,
+} from 'discord.js';
+import { ensureGuildData, saveStore } from './store.ts';
+import type { PersistedStore } from './store.ts';
+import {
+  fetchCachedImageAttachment,
+  formatRupiah,
+  formatWibDate,
+  generateTicketCode,
+  isAllowedDiscordCdnUrl,
+  isBotAdmin,
+  isBotModerator,
+  memberHasRole,
+  renderWelcomeBannerBuffer,
+  resolveCustomEmojiShortcodes,
+  resolveImageOrPinterestUrl,
+} from './utils.ts';
+import type {
+  AutoModRuleKey,
+  GuildViennaData,
+  LogCategory,
+  ManualProduct,
+  ModCase,
+  PunishmentType,
+  QrisInvoice,
+  TicketType,
+} from '../src/types.ts';
+
+interface RuntimeContext {
+  getStore: () => PersistedStore;
+  setStore: (next: PersistedStore) => void;
+  pushLog: (type: LogCategory, summary: string, detail: string) => void;
+  getUptimeString: () => string;
+}
+
+interface TicketWizardDraft {
+  userId: string;
+  guildId: string;
+  panelChannelId: string;
+  panelTitle: string;
+  panelDescription: string;
+  purchaseCategoryId: string;
+  reportCategoryId: string;
+  questionCategoryId: string;
+  memberRoleId: string;
+  purchaseLogChannelId: string;
+  expiresAt: number;
+}
+
+interface PreviewDraft {
+  kind: 'announcement' | 'pricelist';
+  userId: string;
+  guildId: string;
+  channelId: string;
+  title: string;
+  description: string;
+  imageInput: string;
+  resolvedImageUrl: string | null;
+  sourceUrl: string | null;
+  accentColor: string;
+  footer: string;
+  expiresAt: number;
+}
+
+const ticketWizards = new Map<string, TicketWizardDraft>();
+const previewDrafts = new Map<string, PreviewDraft>();
+const pendingProofUploads = new Map<string, { invoiceId: string; guildId: string; channelId: string; userId: string }>();
+const inviteCache = new Map<string, Map<string, number>>();
+const spamWindow = new Map<string, number[]>();
+const processedMessageIds = new Map<string, number>();
+const processedMemberAddKeys = new Map<string, number>();
+const inviteProcessingLocks = new Map<string, Promise<void>>();
+
+const DAY_MS = 24 * 60 * 60 * 1000;
+
+function markProcessedOnce(cache: Map<string, number>, key: string, ttlMs: number): boolean {
+  const now = Date.now();
+  const existing = cache.get(key);
+  if (existing && existing > now) {
+    return false;
+  }
+  if (cache.size > 500) {
+    for (const [entryKey, expiresAt] of cache.entries()) {
+      if (expiresAt <= now) {
+        cache.delete(entryKey);
+      }
+    }
+  }
+  cache.set(key, now + ttlMs);
+  return true;
+}
+
+async function withInviteProcessingLock(guildId: string, fn: () => Promise<void>): Promise<void> {
+  const prev = inviteProcessingLocks.get(guildId) ?? Promise.resolve();
+  const next = prev.catch(() => undefined).then(fn);
+  inviteProcessingLocks.set(guildId, next);
+  try {
+    await next;
+  } finally {
+    if (inviteProcessingLocks.get(guildId) === next) {
+      inviteProcessingLocks.delete(guildId);
+    }
+  }
+}
+
+function formatBoldWelcomeLines(text: string): string {
+  return text
+    .split('\n')
+    .map((line) => {
+      const trimmed = line.trim();
+      if (!trimmed) return '';
+      return trimmed.includes('**') ? trimmed : `**${trimmed}**`;
+    })
+    .filter(Boolean)
+    .join('\n');
+}
+
+function parseHexColor(hex: string, fallback = 0x4f46e5): number {
+  const clean = hex.replace('#', '').trim();
+  if (!/^[0-9a-fA-F]{6}$/.test(clean)) return fallback;
+  return Number.parseInt(clean, 16);
+}
+
+async function deferEphemeralSafe(interaction: ButtonInteraction): Promise<boolean> {
+  const candidate = interaction as unknown as {
+    deferred?: boolean;
+    replied?: boolean;
+    deferReply?: (opts: { flags: number }) => Promise<unknown>;
+  };
+  if (candidate.deferred || candidate.replied || typeof candidate.deferReply !== 'function') {
+    return Boolean(candidate.deferred);
+  }
+  try {
+    await candidate.deferReply({ flags: MessageFlags.Ephemeral });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+async function replyOrEditSafe(
+  interaction: ButtonInteraction,
+  payload: Record<string, unknown>,
+  wasDeferred = false
+): Promise<void> {
+  const candidate = interaction as unknown as {
+    deferred?: boolean;
+    replied?: boolean;
+    reply: (opts: Record<string, unknown>) => Promise<unknown>;
+    editReply?: (opts: Record<string, unknown>) => Promise<unknown>;
+    followUp?: (opts: Record<string, unknown>) => Promise<unknown>;
+  };
+  const isDeferred = wasDeferred || Boolean(candidate.deferred);
+  if (isDeferred && !candidate.replied && typeof candidate.editReply === 'function') {
+    const editPayload = { ...payload };
+    if (typeof editPayload.flags === 'number') {
+      const cleanedFlags = editPayload.flags & ~MessageFlags.Ephemeral;
+      if (cleanedFlags > 0) {
+        editPayload.flags = cleanedFlags;
+      } else {
+        delete editPayload.flags;
+      }
+    }
+    await candidate.editReply(editPayload);
+    return;
+  }
+  if (candidate.replied && typeof candidate.followUp === 'function') {
+    await candidate.followUp(payload);
+    return;
+  }
+  await candidate.reply(payload);
+}
+
+function parseTicketButtonType(customId: string): TicketType | null {
+  if (customId === 'vienna_ticket_buy' || customId === 'vienna_pricelist_buy' || customId.startsWith('vienna_pricelist_buy:')) {
+    return 'purchase';
+  }
+  if (customId === 'vienna_ticket_report') return 'report';
+  if (customId === 'vienna_ticket_ask') return 'question';
+  if (customId.startsWith('ticket:create:')) {
+    const parts = customId.split(':');
+    const action = (parts[parts.length - 1] ?? '').toLowerCase();
+    if (action === 'order' || action === 'buy' || action === 'purchase') return 'purchase';
+    if (action === 'report') return 'report';
+    if (action === 'ask' || action === 'question') return 'question';
+  }
+  return null;
+}
+
+interface ExtractedPricelistInfo {
+  name: string | null;
+  price: number;
+  matchedProduct: ManualProduct | null;
+}
+
+function extractPricelistInfo(interaction: ButtonInteraction, gData: GuildViennaData): ExtractedPricelistInfo {
+  if (interaction.customId.startsWith('vienna_pricelist_buy:')) {
+    const productId = interaction.customId.slice('vienna_pricelist_buy:'.length).trim();
+    const byId = gData.products.find((p) => p.id === productId || p.code.toUpperCase() === productId.toUpperCase());
+    if (byId) {
+      return { name: byId.name, price: byId.price, matchedProduct: byId };
+    }
+  }
+
+  const msg = interaction.message as unknown as { components?: unknown[] } | null | undefined;
+  if (!msg || !Array.isArray(msg.components)) {
+    return { name: null, price: 0, matchedProduct: null };
+  }
+
+  const collectTexts = (nodes: unknown[], out: string[] = []): string[] => {
+    for (const node of nodes) {
+      if (!node || typeof node !== 'object') continue;
+      const obj = node as { content?: unknown; components?: unknown[] };
+      if (typeof obj.content === 'string' && obj.content.trim()) {
+        out.push(obj.content);
+      }
+      if (Array.isArray(obj.components)) {
+        collectTexts(obj.components, out);
+      }
+    }
+    return out;
+  };
+
+  const allText = collectTexts(msg.components).join('\n');
+  if (!allText.trim()) {
+    return { name: null, price: 0, matchedProduct: null };
+  }
+
+  const firstLine = allText
+    .split(/\r?\n/)
+    .map((line) => line.replace(/^#{1,6}\s*/, '').replace(/[*_`~]/g, '').trim())
+    .find(Boolean);
+  const name = firstLine ? firstLine.slice(0, 80) : null;
+
+  const priceMatch = allText.match(/Rp\.?\s*([\d.,]+)/i);
+  const parsedPrice = priceMatch ? Number.parseInt(priceMatch[1].replace(/[^\d]/g, ''), 10) : 0;
+  const price = Number.isFinite(parsedPrice) && parsedPrice > 0 ? parsedPrice : 0;
+
+  const matchedProduct = name
+    ? gData.products.find((p) => p.name.trim().toLowerCase() === name.toLowerCase()) ?? null
+    : null;
+
+  return {
+    name: matchedProduct?.name ?? name,
+    price: matchedProduct?.price ?? price,
+    matchedProduct,
+  };
+}
+
+export function buildTextContainer({
+  title,
+  description,
+  accentColor,
+  imageUrl,
+  imageDescription,
+  imageFirst = false,
+  footer,
+  actionRows = [],
+}: {
+  title?: string;
+  description?: string;
+  accentColor?: number | null;
+  imageUrl?: string | null;
+  imageDescription?: string;
+  imageFirst?: boolean;
+  footer?: string | null;
+  actionRows?: ActionRowBuilder<ButtonBuilder | StringSelectMenuBuilder>[];
+}): ContainerBuilder {
+  const container = new ContainerBuilder();
+  if (accentColor !== null && accentColor !== undefined) {
+    container.setAccentColor(accentColor);
+  }
+  if (imageUrl && imageFirst) {
+    container.addMediaGalleryComponents(
+      new MediaGalleryBuilder().addItems({
+        media: { url: imageUrl },
+        ...(imageDescription ? { description: imageDescription } : {}),
+      })
+    );
+  }
+  if (title) {
+    container.addTextDisplayComponents(new TextDisplayBuilder().setContent(`## ${title}`));
+    container.addSeparatorComponents(
+      new SeparatorBuilder().setDivider(true).setSpacing(SeparatorSpacingSize.Small)
+    );
+  }
+  if (description) {
+    container.addTextDisplayComponents(new TextDisplayBuilder().setContent(description));
+  }
+  if (imageUrl && !imageFirst) {
+    container.addMediaGalleryComponents(
+      new MediaGalleryBuilder().addItems({
+        media: { url: imageUrl },
+        ...(imageDescription ? { description: imageDescription } : {}),
+      })
+    );
+  }
+  if (actionRows.length > 0) {
+    container.addSeparatorComponents(
+      new SeparatorBuilder().setDivider(true).setSpacing(SeparatorSpacingSize.Small)
+    );
+    container.addActionRowComponents(...actionRows);
+  }
+  if (footer) {
+    container.addSeparatorComponents(
+      new SeparatorBuilder().setDivider(true).setSpacing(SeparatorSpacingSize.Small)
+    );
+    container.addTextDisplayComponents(new TextDisplayBuilder().setContent(`-# ${footer}`));
+  }
+  return container;
+}
+
+export function renderWelcomeText(template: string, member: { id: string; user: { username: string }; guild: { name: string } }): string {
+  return template
+    .replace(/\{user\}/g, `<@${member.id}>`)
+    .replace(/\{username\}/g, member.user.username)
+    .replace(/\{server\}/g, member.guild.name);
+}
+
+export function renderInviterText(
+  template: string,
+  member: { id: string; guild?: { name: string } },
+  inviterId: string | null,
+  totalInvites: number
+): string {
+  return template
+    .replace(/\{user\}/g, `<@${member.id}>`)
+    .replace(/\{userinvite\}/g, inviterId ? `<@${inviterId}>` : 'tidak diketahui')
+    .replace(/\{total\}/g, String(totalInvites))
+    .replace(/\{server\}/g, member.guild?.name ?? 'Server');
+}
+
+export function buildPurchaseLogCard(params: {
+  title: string;
+  body: string;
+  imageUrl?: string | null;
+  storeName: string;
+  footer?: string | null;
+}): ContainerBuilder {
+  return buildTextContainer({
+    title: params.title,
+    description: params.body,
+    imageUrl: params.imageUrl ?? null,
+    imageDescription: `${params.storeName} Purchase Log`,
+    footer: params.footer ?? null,
+  });
+}
+
+async function sendPurchaseLogMessage(params: {
+  client: Client;
+  guild: Guild;
+  store: PersistedStore;
+  gData: GuildViennaData;
+  channelId: string;
+  ticketCode: string;
+  buyerId?: string | null;
+  product: string;
+  amount: number;
+  timestamp: number;
+}): Promise<{ id: string; channelId: string } | null> {
+  const { client, guild, store, gData, channelId, ticketCode, buyerId, product, amount, timestamp } = params;
+  if (!channelId) return null;
+  const logCh =
+    guild.channels.cache.get(channelId) ??
+    (await guild.channels.fetch(channelId).catch(() => null));
+  if (!logCh || !logCh.isTextBased()) return null;
+
+  const applyPlaceholders = (tpl: string) =>
+    tpl
+      .replace(/\{store\}/g, store.settings.storeName)
+      .replace(/\{ticket\}/g, ticketCode)
+      .replace(/\{user\}/g, buyerId ? `<@${buyerId}>` : 'Buyer')
+      .replace(/\{product\}/g, product)
+      .replace(/\{amount\}/g, formatRupiah(amount))
+      .replace(/\{date\}/g, formatWibDate(timestamp));
+
+  const title = resolveCustomEmojiShortcodes(
+    applyPlaceholders(store.settings.paymentLogTitleTemplate),
+    client,
+    guild
+  ).text;
+  const body = resolveCustomEmojiShortcodes(
+    applyPlaceholders(store.settings.paymentLogBodyTemplate),
+    client,
+    guild
+  ).text;
+  const footer = resolveCustomEmojiShortcodes(
+    applyPlaceholders(store.settings.paymentLogFooterTemplate),
+    client,
+    guild
+  ).text;
+
+  const files: AttachmentBuilder[] = [];
+  let imageUrl: string | null = null;
+  const logImgUrl = (process.env.PAYMENT_LOG_IMAGE_URL ?? '').trim() || gData.paymentLogImageUrl;
+  if (logImgUrl) {
+    const att = await fetchCachedImageAttachment(logImgUrl, `paylog-${guild.id}`, 'payment-log');
+    if (att) {
+      files.push(att);
+      imageUrl = `attachment://${att.name}`;
+    } else if (isAllowedDiscordCdnUrl(logImgUrl)) {
+      imageUrl = logImgUrl;
+    }
+  }
+
+  const logCard = buildPurchaseLogCard({
+    title,
+    body,
+    imageUrl,
+    storeName: store.settings.storeName,
+    footer: footer || null,
+  });
+
+  const sent = await logCh.send({
+    components: [logCard],
+    files,
+    flags: MessageFlags.IsComponentsV2,
+    allowedMentions: { users: buyerId ? [buyerId] : [], parse: [] },
+  });
+  return { id: sent.id, channelId: logCh.id };
+}
+
+export function buildManualProductCardPayload(params: {
+  client: Client;
+  guild: Guild;
+  product: ManualProduct;
+  mediaUrl: string | null;
+}): ContainerBuilder {
+  const { client, guild, product, mediaUrl } = params;
+  const resolvedName = resolveCustomEmojiShortcodes(product.name, client, guild).text;
+  const resolvedDesc = resolveCustomEmojiShortcodes(product.description, client, guild).text;
+  const resolvedFooter = resolveCustomEmojiShortcodes(
+    product.footer || 'Powered by Vienna • Support Server',
+    client,
+    guild
+  ).text;
+
+  const formattedBullets = resolvedDesc
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter(Boolean)
+    .map((line) => (/^(\*|-|•|>|#)/.test(line) ? line : `* ${line}`))
+    .join('\n');
+
+  const priceBadge = `\`Rp${Math.max(0, Math.round(product.price)).toLocaleString('id-ID')}\` · Kode \`${product.code}\``;
+  const body = [`## ${resolvedName}`, priceBadge, formattedBullets].filter(Boolean).join('\n');
+
+  const row = new ActionRowBuilder<ButtonBuilder>().addComponents(
+    new ButtonBuilder()
+      .setCustomId(`vienna_pricelist_buy:${product.id}`)
+      .setLabel('Buy')
+      .setEmoji('🛒')
+      .setStyle(ButtonStyle.Secondary)
+  );
+
+  return buildTextContainer({
+    description: body,
+    imageUrl: mediaUrl,
+    imageDescription: `Banner produk ${resolvedName}`,
+    imageFirst: true,
+    footer: resolvedFooter,
+    actionRows: [row],
+  });
+}
+
+export async function publishManualProductCard(params: {
+  client: Client;
+  guild: Guild;
+  store: PersistedStore;
+  gData: GuildViennaData;
+  product: ManualProduct;
+  channelId: string;
+  ctx: RuntimeContext;
+}): Promise<{ messageId: string; channelId: string }> {
+  const { client, guild, store, product, channelId, ctx } = params;
+  const targetCh =
+    guild.channels.cache.get(channelId) ??
+    (await guild.channels.fetch(channelId).catch(() => null));
+  if (!targetCh || !targetCh.isTextBased() || !('send' in targetCh)) {
+    throw new Error('Channel tujuan produk tidak ditemukan atau bukan channel teks.');
+  }
+
+  const files: AttachmentBuilder[] = [];
+  let mediaUrl: string | null = null;
+  if (product.imageUrl.trim()) {
+    const resolved = await resolveImageOrPinterestUrl(product.imageUrl.trim());
+    const urlToFetch = resolved.ok ? resolved.imageUrl : product.imageUrl.trim();
+    if (urlToFetch) {
+      const att = await fetchCachedImageAttachment(
+        urlToFetch,
+        `product-${guild.id}-${product.id}`,
+        `product-${product.code.toLowerCase()}`
+      );
+      if (att) {
+        files.push(att);
+        mediaUrl = `attachment://${att.name}`;
+      } else if (isAllowedDiscordCdnUrl(urlToFetch)) {
+        mediaUrl = urlToFetch;
+      }
+    }
+  }
+
+  const card = buildManualProductCardPayload({ client, guild, product, mediaUrl });
+  const sent = await targetCh.send({
+    components: [card],
+    files,
+    flags: MessageFlags.IsComponentsV2,
+    allowedMentions: { parse: [] },
+  });
+
+  product.channelId = targetCh.id;
+  product.messageId = sent.id;
+  product.updatedAt = Date.now();
+  saveStore(store);
+  ctx.pushLog('ticket', `Produk "${product.name}" [${product.code}] dikirim ke #${targetCh.name ?? channelId}`, formatRupiah(product.price));
+  return { messageId: sent.id, channelId: targetCh.id };
+}
+
+function buildPurchaseWelcomeCard(params: {
+  userId: string;
+  ticketCode: string;
+  productName: string;
+  productCode: string;
+  amount: number;
+  invoiceId: string;
+  products: ManualProduct[];
+}): ContainerBuilder {
+  const { userId, ticketCode, productName, productCode, amount, invoiceId, products } = params;
+  const greeting = `Halo <@${userId}>! Terima kasih sudah membuka tiket pembelian **#${ticketCode}**.`;
+  const formatBlock = [
+    '**FORMAT PEMBELIAN**',
+    `• Pembeli      : <@${userId}>`,
+    `• Kode Produk  : \`${productCode || 'ISI-KODE-PRODUK'}\``,
+    `• Nama Produk  : ${productName}`,
+    `• Nominal      : ${amount > 0 ? formatRupiah(amount) : 'Sesuai Produk'}`,
+    `• Kode Tiket   : \`#${ticketCode}\``,
+    '• Catatan      : (isi detail/jumlah bila ada)',
+  ].join('\n');
+  const guide =
+    'Ketik **qris** / **kris** / **kode pembayaran** di channel ini atau tekan tombol **Kirim QRIS** di bawah jika ingin langsung membayar dengan QRIS.';
+
+  const rows: ActionRowBuilder<ButtonBuilder | StringSelectMenuBuilder>[] = [];
+  if (!productCode && products.length > 0) {
+    const select = new StringSelectMenuBuilder()
+      .setCustomId(`vienna_ticket_product_select:${ticketCode}`)
+      .setPlaceholder('Pilih produk dari katalog toko (opsional)')
+      .addOptions(
+        products.slice(0, 25).map((p) => ({
+          label: `${p.name} (${p.code})`.slice(0, 100),
+          description: `${formatRupiah(p.price)} • Kode: ${p.code}`.slice(0, 100),
+          value: p.id,
+        }))
+      );
+    rows.push(new ActionRowBuilder<StringSelectMenuBuilder>().addComponents(select));
+  }
+
+  rows.push(
+    new ActionRowBuilder<ButtonBuilder>().addComponents(
+      new ButtonBuilder()
+        .setCustomId(`vienna_ticket_qris:${invoiceId}`)
+        .setLabel('Kirim QRIS')
+        .setEmoji('💳')
+        .setStyle(ButtonStyle.Primary),
+      new ButtonBuilder()
+        .setCustomId(`vienna_ticket_close:${ticketCode}`)
+        .setLabel('Close Ticket (Admin)')
+        .setEmoji('🔒')
+        .setStyle(ButtonStyle.Danger)
+    )
+  );
+
+  return buildTextContainer({
+    title: `🛒 Ticket Purchase • #${ticketCode}`,
+    description: `${greeting}\n\n${formatBlock}\n\n${guide}`,
+    footer: 'Invoice masuk otomatis ke Riwayat Invoice QRIS Manual • Hanya pembuat tiket & admin yang melihat channel ini.',
+    actionRows: rows,
+  });
+}
+
+async function buildQrisCardMessagePayload(params: {
+  guild: Guild;
+  gData: GuildViennaData;
+  invoice: QrisInvoice;
+}): Promise<{
+  card: ContainerBuilder;
+  files: AttachmentBuilder[];
+  hasImage: boolean;
+}> {
+  const { guild, gData, invoice } = params;
+  const qrisUrl = (process.env.QRIS_IMAGE_URL ?? '').trim() || gData.qrisImageUrl;
+  const files: AttachmentBuilder[] = [];
+  let qrisAttachmentUrl: string | null = null;
+  if (qrisUrl) {
+    const att = await fetchCachedImageAttachment(qrisUrl, `qris-${guild.id}`, 'qris-code');
+    if (att) {
+      files.push(att);
+      qrisAttachmentUrl = `attachment://${att.name}`;
+    } else if (isAllowedDiscordCdnUrl(qrisUrl)) {
+      qrisAttachmentUrl = qrisUrl;
+    }
+  }
+
+  const row = new ActionRowBuilder<ButtonBuilder>().addComponents(
+    new ButtonBuilder()
+      .setCustomId(`vienna_qris_submit:${invoice.id}`)
+      .setLabel('Submit Payment Proof')
+      .setEmoji('📤')
+      .setStyle(ButtonStyle.Primary)
+  );
+
+  const card = new ContainerBuilder()
+    .setAccentColor(0x6f42c1)
+    .addTextDisplayComponents(new TextDisplayBuilder().setContent('## ୨୧ QRIS PAYMENT'))
+    .addSeparatorComponents(
+      new SeparatorBuilder().setDivider(true).setSpacing(SeparatorSpacingSize.Small)
+    )
+    .addTextDisplayComponents(
+      new TextDisplayBuilder().setContent(
+        [
+          `**Barang:** ${invoice.product}`,
+          `**Ticket:**\n\`\`\`ansi\n\u001b[33m${invoice.ticketCode}\u001b[0m\n\`\`\``,
+          `**Harga:** ${invoice.amount > 0 ? formatRupiah(invoice.amount) : 'Sesuai Order'}`,
+          '**Status:** Pending',
+          `**Referensi:** \`${invoice.id}\``,
+          !qrisAttachmentUrl
+            ? '\n⚠️ *Gambar QRIS belum diatur atau gagal dimuat. Admin dapat mengatur URL QRIS di dashboard.*'
+            : '',
+        ]
+          .filter(Boolean)
+          .join('\n')
+      )
+    );
+  if (qrisAttachmentUrl) {
+    card.addMediaGalleryComponents(
+      new MediaGalleryBuilder().addItems({
+        media: { url: qrisAttachmentUrl },
+        description: 'QRIS pembayaran resmi toko',
+      })
+    );
+  }
+  card.addActionRowComponents(row);
+  card.addTextDisplayComponents(new TextDisplayBuilder().setContent('-# Vienna Store • Secure QRIS Payment'));
+
+  return { card, files, hasImage: Boolean(qrisAttachmentUrl) };
+}
+
+async function sendOrCreateQrisForChannel(params: {
+  guild: Guild;
+  store: PersistedStore;
+  gData: GuildViennaData;
+  channel: { id: string; send: (payload: Record<string, unknown>) => Promise<{ id: string }> };
+  userId: string;
+  preferredInvoiceId?: string;
+  ctx: RuntimeContext;
+}): Promise<QrisInvoice> {
+  const { guild, store, gData, channel, userId, preferredInvoiceId, ctx } = params;
+  const activeTicket = gData.activeTickets.find((t) => t.channelId === channel.id);
+
+  let inv =
+    (preferredInvoiceId ? gData.invoices.find((i) => i.id === preferredInvoiceId) : undefined) ??
+    gData.invoices.find((i) => i.channelId === channel.id && i.status === 'unpaid') ??
+    gData.invoices.find((i) => i.buyerId === userId && i.status === 'unpaid');
+
+  if (!inv) {
+    const ticketCode = activeTicket?.code ?? generateTicketCode(gData.usedTicketCodes);
+    if (!gData.usedTicketCodes.includes(ticketCode)) {
+      gData.usedTicketCodes.push(ticketCode);
+    }
+    inv = {
+      id: crypto.randomUUID().slice(0, 8),
+      ticketCode,
+      channelId: channel.id,
+      invoiceMessageId: '',
+      reviewMessageId: null,
+      buyerId: activeTicket?.userId ?? userId,
+      submittedById: null,
+      product: `Order Tiket #${ticketCode}`,
+      amount: 0,
+      proofUrl: null,
+      status: 'unpaid',
+      createdAt: Date.now(),
+      updatedAt: Date.now(),
+    };
+    gData.invoices.unshift(inv);
+  }
+
+  const { card, files } = await buildQrisCardMessagePayload({ guild, gData, invoice: inv });
+  const sent = await channel.send({
+    components: [card],
+    files,
+    flags: MessageFlags.IsComponentsV2,
+    allowedMentions: { parse: [] },
+  });
+  inv.invoiceMessageId = sent.id;
+  inv.updatedAt = Date.now();
+  saveStore(store);
+  ctx.pushLog('payment', `QRIS otomatis dikirim (#${inv.ticketCode})`, `${inv.product} · ${formatRupiah(inv.amount)}`);
+  return inv;
+}
+
+export function buildVerifyContainer({
+  bannerUrl,
+  avatarUrl,
+  roleId,
+  memberId,
+  memberUsername,
+  serverNickname,
+  isSuccess,
+}: {
+  bannerUrl?: string | null;
+  avatarUrl: string;
+  roleId: string;
+  memberId?: string;
+  memberUsername?: string;
+  serverNickname?: string;
+  isSuccess: boolean;
+}): ContainerBuilder {
+  const statusText = isSuccess
+    ? `## Identitas Terverifikasi\n<@${memberId}> berhasil menyelesaikan verifikasi dan mendapatkan <@&${roleId}>.\n\n**Nama server**\n${serverNickname ?? ''}`
+    : '## Verifikasi Identitas\nStatus: **Belum terverifikasi**\n\nLakukan verifikasi untuk mendapatkan akses ke server.';
+  const statusLabel = isSuccess ? 'VERIFIKASI BERHASIL' : 'VERIFIKASI ANGGOTA';
+
+  const card = new ContainerBuilder().addSectionComponents(
+    new SectionBuilder()
+      .addTextDisplayComponents(new TextDisplayBuilder().setContent(`### ${statusLabel}\n${statusText}`))
+      .setThumbnailAccessory(
+        new ThumbnailBuilder()
+          .setURL(avatarUrl)
+          .setDescription(isSuccess ? `Foto profil ${memberUsername ?? 'member'}` : 'Ikon server Vienna')
+      )
+  );
+
+  if (bannerUrl) {
+    card.addMediaGalleryComponents(
+      new MediaGalleryBuilder().addItems({
+        media: { url: bannerUrl },
+        description: 'Banner verifikasi Vienna',
+      })
+    );
+  }
+
+  if (isSuccess) {
+    card.addSeparatorComponents(
+      new SeparatorBuilder().setDivider(true).setSpacing(SeparatorSpacingSize.Small)
+    );
+    card.addTextDisplayComponents(new TextDisplayBuilder().setContent('Status: **Terverifikasi**'));
+  }
+
+  card.addSeparatorComponents(
+    new SeparatorBuilder().setDivider(true).setSpacing(SeparatorSpacingSize.Small)
+  );
+  card.addActionRowComponents(
+    new ActionRowBuilder<ButtonBuilder>().addComponents(
+      new ButtonBuilder()
+        .setCustomId('vienna_verify_open')
+        .setLabel('✦ Verifikasi Sekarang')
+        .setStyle(ButtonStyle.Secondary)
+    )
+  );
+  return card;
+}
+
+async function buildVerifyPanelPayload(
+  client: Client,
+  guild: Guild,
+  guildData: GuildViennaData
+) {
+  const bannerUrl = (process.env.VERIFY_BANNER_URL ?? '').trim() || guildData.verifyBannerUrl;
+  const files: AttachmentBuilder[] = [];
+  let imageAttachmentUrl: string | null = null;
+
+  if (bannerUrl) {
+    const att = await fetchCachedImageAttachment(bannerUrl, `verify-${guild.id}`, 'verify-banner');
+    if (att) {
+      files.push(att);
+      imageAttachmentUrl = `attachment://${att.name}`;
+    }
+  }
+
+  const iconUrl =
+    guild.iconURL({ extension: 'png', size: 256 }) ??
+    client.user?.displayAvatarURL({ extension: 'png', size: 256 }) ??
+    'https://cdn.discordapp.com/embed/avatars/0.png';
+
+  const card = buildVerifyContainer({
+    bannerUrl: imageAttachmentUrl,
+    avatarUrl: iconUrl,
+    roleId: guildData.verify.verifyRoleId,
+    isSuccess: false,
+  });
+
+  return {
+    components: [card],
+    flags: MessageFlags.IsComponentsV2 as const,
+    files,
+  };
+}
+
+async function buildTicketPanelPayload(client: Client, guild: Guild, guildData: GuildViennaData) {
+  const bannerUrl = (process.env.TICKET_BANNER_URL ?? '').trim() || guildData.ticketBannerUrl;
+  const files: AttachmentBuilder[] = [];
+  let imageAttachmentUrl: string | null = null;
+
+  if (bannerUrl) {
+    const att = await fetchCachedImageAttachment(bannerUrl, `ticket-${guild.id}`, 'ticket-banner');
+    if (att) {
+      files.push(att);
+      imageAttachmentUrl = `attachment://${att.name}`;
+    }
+  }
+
+  const rawTitle = guildData.ticket.panelTitle || '୨୧ 𝐓𝐢𝐜𝐤𝐞𝐭 𝐂𝐞𝐧𝐭𝐞𝐫';
+  const rawDesc = guildData.ticket.panelDescription || 'Pilih kategori tiket di bawah.';
+  const resTitle = resolveCustomEmojiShortcodes(rawTitle, client, guild);
+  const resDesc = resolveCustomEmojiShortcodes(rawDesc, client, guild);
+  const cleanTitle =
+    resTitle.unresolved.length > 0
+      ? resTitle.text.replace(/(?:<a?:[a-zA-Z0-9_]{2,32}:>|(?<!<a?:):[a-zA-Z0-9_]{2,32}:(?!\d+>))/g, '').trim()
+      : resTitle.text;
+  let cleanDesc =
+    resDesc.unresolved.length > 0
+      ? resDesc.text.replace(/(?:<a?:[a-zA-Z0-9_]{2,32}:>|(?<!<a?:):[a-zA-Z0-9_]{2,32}:(?!\d+>))/g, '').trim()
+      : resDesc.text;
+
+  const footerText = guildData.ticket.panelFooter || '© Vienna — We Appreciate Your Support!';
+  // Avoid duplicate footer if description already ends with "-# © Vienna..."
+  if (cleanDesc.includes(`-# ${footerText}`)) {
+    cleanDesc = cleanDesc.replace(`-# ${footerText}`, '').trim();
+  }
+
+  const row = new ActionRowBuilder<ButtonBuilder>().addComponents(
+    new ButtonBuilder()
+      .setCustomId('vienna_ticket_buy')
+      .setEmoji('🛒')
+      .setLabel('Buy')
+      .setStyle(ButtonStyle.Secondary),
+    new ButtonBuilder()
+      .setCustomId('vienna_ticket_report')
+      .setEmoji('❗')
+      .setLabel('Report')
+      .setStyle(ButtonStyle.Secondary),
+    new ButtonBuilder()
+      .setCustomId('vienna_ticket_ask')
+      .setEmoji('❔')
+      .setLabel('Ask')
+      .setStyle(ButtonStyle.Secondary)
+  );
+
+  const card = buildTextContainer({
+    title: cleanTitle,
+    description: cleanDesc,
+    imageUrl: imageAttachmentUrl,
+    imageDescription: 'Banner panel ticket Vienna',
+    imageFirst: true,
+    footer: footerText,
+    actionRows: [row],
+  });
+
+  return {
+    components: [card],
+    flags: MessageFlags.IsComponentsV2 as const,
+    files,
+    allowedMentions: { parse: [] as never[] },
+  };
+}
+
+export async function syncGuildInviteCache(client: Client): Promise<void> {
+  for (const guild of client.guilds.cache.values()) {
+    try {
+      const invites = await guild.invites.fetch();
+      const map = new Map<string, number>();
+      for (const inv of invites.values()) {
+        map.set(inv.code, inv.uses ?? 0);
+      }
+      inviteCache.set(guild.id, map);
+    } catch {
+      // Bot lacks ManageGuild/ViewInvites on this guild
+    }
+  }
+}
+
+export async function refreshSavedPanelsOnStartup(
+  client: Client,
+  ctx: RuntimeContext
+): Promise<void> {
+  const store = ctx.getStore();
+  for (const guild of client.guilds.cache.values()) {
+    const gData = ensureGuildData(store, guild.id);
+    if (gData.verify.channelId && gData.verify.panelMessageId) {
+      try {
+        const ch =
+          guild.channels.cache.get(gData.verify.channelId) ??
+          (await guild.channels.fetch(gData.verify.channelId).catch(() => null));
+        if (ch && ch.isTextBased()) {
+          const msg = await ch.messages.fetch(gData.verify.panelMessageId);
+          const payload = await buildVerifyPanelPayload(client, guild, gData);
+          if (!msg.embeds?.length && !msg.content) {
+            try {
+              await msg.edit({ ...payload, attachments: [] });
+            } catch {
+              const replacement = await ch.send(payload);
+              await msg.delete().catch(() => undefined);
+              gData.verify.panelMessageId = replacement.id;
+              saveStore(store);
+            }
+          } else {
+            const replacement = await ch.send(payload);
+            await msg.delete().catch(() => undefined);
+            gData.verify.panelMessageId = replacement.id;
+            saveStore(store);
+          }
+          ctx.pushLog('verify', 'Panel verifikasi disinkronkan saat startup', guild.name);
+        }
+      } catch (err) {
+        const detail = err instanceof Error ? err.message : 'Gagal sinkron panel verifikasi';
+        ctx.pushLog('error', 'Panel verifikasi gagal disinkronkan saat startup', detail);
+      }
+    }
+
+    if (gData.ticket.panelChannelId && gData.ticket.panelMessageId) {
+      try {
+        const ch =
+          guild.channels.cache.get(gData.ticket.panelChannelId) ??
+          (await guild.channels.fetch(gData.ticket.panelChannelId).catch(() => null));
+        if (ch && ch.isTextBased()) {
+          const msg = await ch.messages.fetch(gData.ticket.panelMessageId);
+          const payload = await buildTicketPanelPayload(client, guild, gData);
+          if (!msg.embeds?.length && !msg.content) {
+            try {
+              await msg.edit({ ...payload, attachments: [] });
+            } catch {
+              const replacement = await ch.send(payload);
+              await msg.delete().catch(() => undefined);
+              gData.ticket.panelMessageId = replacement.id;
+              saveStore(store);
+            }
+          } else {
+            const replacement = await ch.send(payload);
+            await msg.delete().catch(() => undefined);
+            gData.ticket.panelMessageId = replacement.id;
+            saveStore(store);
+          }
+          ctx.pushLog('ticket', 'Panel tiket disinkronkan saat startup', guild.name);
+        }
+      } catch (err) {
+        const detail = err instanceof Error ? err.message : 'Gagal sinkron panel tiket';
+        ctx.pushLog('error', 'Panel tiket gagal disinkronkan saat startup', detail);
+      }
+    }
+  }
+}
+
+async function recordModCase(
+  guild: Guild,
+  gData: GuildViennaData,
+  store: PersistedStore,
+  entry: Omit<ModCase, 'caseNumber' | 'timestamp'>
+): Promise<ModCase> {
+  const nextNum = (gData.modCases[0]?.caseNumber ?? 0) + 1;
+  const modCase: ModCase = {
+    ...entry,
+    caseNumber: nextNum,
+    timestamp: Date.now(),
+  };
+  gData.modCases.unshift(modCase);
+  if (gData.modCases.length > 200) gData.modCases.length = 200;
+  saveStore(store);
+
+  if (gData.modLogChannelId) {
+    const ch = guild.channels.cache.get(gData.modLogChannelId);
+    if (ch && ch.isTextBased()) {
+      const embed = new EmbedBuilder()
+        .setColor(0xf59e0b)
+        .setTitle(`Case #${modCase.caseNumber} • ${modCase.action.toUpperCase()}`)
+        .addFields(
+          { name: 'Member', value: `${modCase.targetTag} (${modCase.targetId})`, inline: true },
+          { name: 'Moderator', value: `${modCase.moderatorTag}`, inline: true },
+          { name: 'Alasan', value: modCase.reason || 'Tanpa alasan' }
+        )
+        .setTimestamp(modCase.timestamp);
+      await ch.send({ embeds: [embed] }).catch(() => undefined);
+    }
+  }
+  return modCase;
+}
+
+async function purgeChannelMessages(
+  channel: TextBasedChannel,
+  limit?: number
+): Promise<{ deleted: number; failed: number }> {
+  if (!('messages' in channel) || channel.isDMBased()) {
+    return { deleted: 0, failed: 0 };
+  }
+  let deleted = 0;
+  let failed = 0;
+  let remaining = limit ?? Number.POSITIVE_INFINITY;
+  let beforeId: string | undefined;
+  const fourteenDaysAgo = Date.now() - 14 * DAY_MS + 60_000;
+
+  while (remaining > 0) {
+    const batchSize = Math.min(100, remaining);
+    const fetched = await channel.messages.fetch({ limit: batchSize, before: beforeId });
+    if (fetched.size === 0) break;
+
+    beforeId = fetched.last()?.id;
+    const recent = fetched.filter((m) => m.createdTimestamp > fourteenDaysAgo);
+    const older = fetched.filter((m) => m.createdTimestamp <= fourteenDaysAgo);
+
+    if (recent.size >= 2 && 'bulkDelete' in channel) {
+      try {
+        const bulkRes = await channel.bulkDelete(recent, true);
+        deleted += bulkRes.size;
+        const missed = recent.size - bulkRes.size;
+        failed += missed;
+      } catch {
+        for (const msg of recent.values()) {
+          try {
+            await msg.delete();
+            deleted += 1;
+          } catch {
+            failed += 1;
+          }
+        }
+      }
+    } else {
+      for (const msg of recent.values()) {
+        try {
+          await msg.delete();
+          deleted += 1;
+        } catch {
+          failed += 1;
+        }
+      }
+    }
+
+    for (const msg of older.values()) {
+      try {
+        await msg.delete();
+        deleted += 1;
+      } catch {
+        failed += 1;
+      }
+    }
+
+    remaining -= fetched.size;
+    if (fetched.size < batchSize) break;
+  }
+
+  return { deleted, failed };
+}
+
+async function sendWelcomeForMember(
+  client: Client,
+  member: GuildMember,
+  gData: GuildViennaData,
+  store: PersistedStore,
+  channel: { send: (payload: Record<string, unknown>) => Promise<unknown> },
+  ctx: RuntimeContext
+): Promise<boolean> {
+  const rawTitle = renderWelcomeText(gData.welcomeTitle || store.settings.welcomeTitle, member);
+  const rawDesc = renderWelcomeText(gData.welcomeDescription || store.settings.welcomeMessage, member);
+
+  const resolvedTitle = resolveCustomEmojiShortcodes(rawTitle, client, member.guild);
+  const resolvedDesc = resolveCustomEmojiShortcodes(rawDesc, client, member.guild);
+  const cleanTitle =
+    resolvedTitle.unresolved.length > 0
+      ? resolvedTitle.text.replace(/:([a-zA-Z0-9_]{2,32}):/g, '').trim()
+      : resolvedTitle.text;
+  const cleanDesc =
+    resolvedDesc.unresolved.length > 0
+      ? resolvedDesc.text.replace(/:([a-zA-Z0-9_]{2,32}):/g, '').trim()
+      : resolvedDesc.text;
+
+  if (resolvedTitle.unresolved.length > 0 || resolvedDesc.unresolved.length > 0) {
+    ctx.pushLog(
+      'welcome',
+      'Shortcode emoji tidak ditemukan pada welcome',
+      [...resolvedTitle.unresolved, ...resolvedDesc.unresolved].join(', ')
+    );
+  }
+
+  try {
+    const bgUrl = (process.env.WELCOME_BACKGROUND_URL ?? '').trim() || gData.welcomeBackgroundUrl;
+    const bannerBuf = await renderWelcomeBannerBuffer(member, bgUrl);
+    const att = new AttachmentBuilder(bannerBuf, { name: 'welcome.png' });
+    const formattedTitle = cleanTitle ? formatBoldWelcomeLines(cleanTitle) : '';
+    const welcomeContent =
+      [formattedTitle, cleanDesc].filter(Boolean).join('\n') ||
+      `**𝑾𝒆𝒍𝒄𝒐𝒎𝒆, <@${member.id}>!**\n**To the Royal House ${member.guild.name}.**`;
+    await channel.send({
+      content: welcomeContent,
+      files: [att],
+      allowedMentions: { users: [member.id], parse: [] },
+    });
+    ctx.pushLog('welcome', `Welcome card dikirim untuk ${member.user.tag}`, member.guild.name);
+    return true;
+  } catch (err) {
+    ctx.pushLog('error', 'Gagal mengirim welcome card', err instanceof Error ? err.message : String(err));
+    return false;
+  }
+}
+
+async function sendInviterLogForMember(
+  client: Client,
+  member: { id: string; user: { tag: string }; guild: Guild },
+  gData: GuildViennaData,
+  inviterId: string | null,
+  totalInvites: number,
+  channel: { send: (payload: Record<string, unknown>) => Promise<unknown> },
+  ctx: RuntimeContext
+): Promise<void> {
+  const rawMsg = renderInviterText(gData.inviterTemplate, member, inviterId, totalInvites);
+  const resolved = resolveCustomEmojiShortcodes(rawMsg, client, member.guild);
+  const clean =
+    resolved.unresolved.length > 0
+      ? resolved.text.replace(/:([a-zA-Z0-9_]{2,32}):/g, '').trim()
+      : resolved.text;
+  await channel.send({
+    content: clean,
+    allowedMentions: {
+      users: inviterId ? [member.id, inviterId] : [member.id],
+      parse: [],
+    },
+  });
+  ctx.pushLog(
+    'welcome',
+    `Inviter log: ${member.user.tag}`,
+    inviterId ? `Diundang oleh ${inviterId} (${totalInvites})` : 'Pengundang tidak terdeteksi'
+  );
+}
+
+export async function handleGuildMemberAdd(
+  client: Client,
+  member: GuildMember,
+  ctx: RuntimeContext
+): Promise<void> {
+  if (
+    member.guild?.id &&
+    member.id &&
+    !markProcessedOnce(processedMemberAddKeys, `${member.guild.id}:${member.id}`, 15_000)
+  ) {
+    return;
+  }
+
+  const store = ctx.getStore();
+  const gData = ensureGuildData(store, member.guild.id);
+
+  // 1. Welcome Banner + Message
+  const welcomeChannelId = gData.welcomeChannelId || store.settings.welcomeChannelId;
+  if (store.settings.welcomeEnabled && welcomeChannelId) {
+    const ch =
+      member.guild.channels.cache.get(welcomeChannelId) ??
+      (await member.guild.channels.fetch(welcomeChannelId).catch(() => null));
+    if (ch && ch.isTextBased()) {
+      await sendWelcomeForMember(client, member, gData, store, ch, ctx);
+    }
+  }
+
+  // 2. Inviter Attribution
+  if (gData.inviterChannelId) {
+    await withInviteProcessingLock(member.guild.id, async () => {
+      let matchedInviterId: string | null = null;
+      try {
+        const prevInvites = inviteCache.get(member.guild.id) ?? new Map<string, number>();
+        const newInvites = await member.guild.invites.fetch();
+        const nextMap = new Map<string, number>();
+
+        for (const inv of newInvites.values()) {
+          const uses = inv.uses ?? 0;
+          nextMap.set(inv.code, uses);
+          const prevUses = prevInvites.get(inv.code) ?? 0;
+          if (uses > prevUses && inv.inviter?.id && !matchedInviterId) {
+            matchedInviterId = inv.inviter.id;
+          }
+        }
+        inviteCache.set(member.guild.id, nextMap);
+      } catch {
+        // Ignore missing ManageGuild/Invite attribution failures; log will still report fallback
+      }
+
+      if (matchedInviterId) {
+        gData.inviteCounts[matchedInviterId] = (gData.inviteCounts[matchedInviterId] ?? 0) + 1;
+        saveStore(store);
+      }
+
+      try {
+        const invCh =
+          member.guild.channels.cache.get(gData.inviterChannelId) ??
+          (await member.guild.channels.fetch(gData.inviterChannelId).catch(() => null));
+        if (invCh && invCh.isTextBased()) {
+          const total = matchedInviterId ? gData.inviteCounts[matchedInviterId] ?? 0 : 0;
+          await sendInviterLogForMember(client, member, gData, matchedInviterId, total, invCh, ctx);
+        }
+      } catch (err) {
+        ctx.pushLog('error', 'Gagal mengirim inviter log', err instanceof Error ? err.message : String(err));
+      }
+    });
+  }
+}
+
+export async function handleGuildMemberRemove(
+  member: GuildMember,
+  ctx: RuntimeContext
+): Promise<void> {
+  const store = ctx.getStore();
+  const gData = ensureGuildData(store, member.guild.id);
+  const record = gData.verifyRecords[member.id];
+  if (record) {
+    record.leftAt = Date.now();
+    saveStore(store);
+  }
+}
+
+export async function handleMessageCreate(
+  client: Client,
+  message: Message,
+  ctx: RuntimeContext
+): Promise<void> {
+  if (message.author.bot || !message.guild) return;
+  if (message.id && !markProcessedOnce(processedMessageIds, message.id, 60_000)) {
+    return;
+  }
+  const store = ctx.getStore();
+  const gData = ensureGuildData(store, message.guild.id);
+  const member = message.member;
+
+  // 1. Check pending QRIS proof upload in this channel
+  const proofKey = `${message.channelId}:${message.author.id}`;
+  const pendingProof = pendingProofUploads.get(proofKey);
+  if (pendingProof && message.attachments.size > 0) {
+    const firstAtt = message.attachments.first();
+    if (firstAtt && (firstAtt.contentType?.startsWith('image/') || /\.(png|jpe?g|webp|gif)$/i.test(firstAtt.name))) {
+      const inv = gData.invoices.find((i) => i.id === pendingProof.invoiceId);
+      if (inv && inv.status === 'unpaid') {
+        inv.proofUrl = firstAtt.url;
+        inv.submittedById = message.author.id;
+        inv.status = 'pending';
+        inv.updatedAt = Date.now();
+        pendingProofUploads.delete(proofKey);
+
+        const reviewEmbed = new EmbedBuilder()
+          .setColor(0xf59e0b)
+          .setTitle(`Bukti Pembayaran • #${inv.ticketCode}`)
+          .addFields(
+            { name: 'Pembeli', value: `<@${message.author.id}>`, inline: true },
+            { name: 'Produk', value: inv.product, inline: true },
+            { name: 'Nominal', value: formatRupiah(inv.amount), inline: true }
+          )
+          .setImage(firstAtt.url)
+          .setFooter({ text: 'Admin: jalankan /acc payment di channel ini untuk menyetujui' })
+          .setTimestamp();
+
+        const denyRow = new ActionRowBuilder<ButtonBuilder>().addComponents(
+          new ButtonBuilder()
+            .setCustomId(`vienna_qris_deny:${inv.id}`)
+            .setLabel('Deny Payment')
+            .setStyle(ButtonStyle.Danger)
+        );
+
+        const reviewMsg = await message.reply({ embeds: [reviewEmbed], components: [denyRow] });
+        inv.reviewMessageId = reviewMsg.id;
+        saveStore(store);
+        ctx.pushLog('payment', `Bukti QRIS dikirim (#${inv.ticketCode})`, `${message.author.tag} · ${formatRupiah(inv.amount)}`);
+        return;
+      }
+    }
+  }
+
+  // 2. Admin !hapus[:jumlah] shortcut
+  const content = message.content.trim();
+  if (content === '!hapus' || /^!hapus:\d+$/.test(content)) {
+    if (!isBotAdmin(member, gData)) {
+      await message.reply('Hanya Admin bot yang dapat menjalankan `!hapus`.').catch(() => undefined);
+      return;
+    }
+    const countStr = content.includes(':') ? content.split(':')[1] : '';
+    const amount = countStr ? Math.min(1000, Math.max(1, Number.parseInt(countStr, 10))) : undefined;
+    const statusMsg = await message.reply('Menghapus pesan...').catch(() => null);
+    const { deleted, failed } = await purgeChannelMessages(message.channel, amount);
+    const summary =
+      failed > 0
+        ? `Selesai: ${deleted} pesan dihapus, ${failed} pesan gagal dihapus. Jalankan ulang perintah untuk mencoba lagi.`
+        : `Selesai: ${deleted} pesan berhasil dihapus.`;
+    ctx.pushLog('mod', `!hapus oleh ${message.author.tag}`, summary);
+    if (statusMsg) {
+      await statusMsg.edit(summary).catch(() => undefined);
+      setTimeout(() => void statusMsg.delete().catch(() => undefined), 6000);
+    }
+    return;
+  }
+
+  // 2b. Purchase Ticket: auto-bind Kode Produk & auto-send QRIS when buyer requests QRIS/Kris
+  const activeTicketInChannel = gData.activeTickets.find((t) => t.channelId === message.channelId);
+  const channelName =
+    message.channel && 'name' in message.channel && typeof message.channel.name === 'string'
+      ? message.channel.name
+      : '';
+  const hasChannelUnpaidInvoice = gData.invoices.some(
+    (i) => i.channelId === message.channelId && i.status === 'unpaid'
+  );
+  const isPurchaseChannel =
+    activeTicketInChannel?.type === 'purchase' ||
+    channelName.startsWith('purchase-') ||
+    hasChannelUnpaidInvoice;
+
+  if (isPurchaseChannel && gData.products.length > 0 && content && !content.startsWith(store.settings.prefix)) {
+    const codeMatch = content.match(/kode\s*produk\s*:\s*`?([a-z0-9_-]{2,24})`?/i);
+    const candidateCode = (codeMatch?.[1] ?? content.replace(/[`*]/g, '').trim()).toUpperCase();
+    const matchedProd = gData.products.find(
+      (p) =>
+        p.code.toUpperCase() === candidateCode ||
+        content.toUpperCase().split(/\s+/).includes(p.code.toUpperCase())
+    );
+    if (matchedProd) {
+      const openInv = gData.invoices.find(
+        (i) => i.channelId === message.channelId && i.status === 'unpaid'
+      );
+      if (openInv && (openInv.amount === 0 || openInv.product.startsWith('Order Tiket #'))) {
+        openInv.product = `${matchedProd.name} [${matchedProd.code}]`;
+        openInv.amount = matchedProd.price;
+        openInv.updatedAt = Date.now();
+        saveStore(store);
+
+        const qrisRow = new ActionRowBuilder<ButtonBuilder>().addComponents(
+          new ButtonBuilder()
+            .setCustomId(`vienna_ticket_qris:${openInv.id}`)
+            .setLabel('Kirim QRIS')
+            .setEmoji('💳')
+            .setStyle(ButtonStyle.Primary)
+        );
+        await message
+          .reply({
+            content: `✅ Kode produk **${matchedProd.code}** terdeteksi (**${matchedProd.name}** · ${formatRupiah(matchedProd.price)}) dan sudah dicatat ke **Riwayat Invoice QRIS Manual** (#${openInv.ticketCode}). Ketik **qris** / klik tombol di bawah untuk membayar.`,
+            components: [qrisRow],
+            allowedMentions: { parse: [] },
+          })
+          .catch(() => undefined);
+      }
+    }
+  }
+
+  const askedQrisInTicket =
+    isPurchaseChannel &&
+    (/\b(qris|kris|qrisnya|krisnya|qr)\b/i.test(content) ||
+      /kode\s+pembayaran|minta\s+(?:kode\s+)?(?:qris|kris|bayar|pembayaran)|bayar\s+(?:pakai\s+)?(?:qris|kris)/i.test(
+        content
+      ));
+  const askedQrisExplicit =
+    /(?:minta|kirim|mau|kode\s+pembayaran|bayar\s+(?:pakai|via|lewat)?)\s+(?:kode\s+)?(?:qris|kris)\b|kode\s+pembayaran\s+(?:qris|kris)/i.test(
+      content
+    );
+
+  if ((askedQrisInTicket || askedQrisExplicit) && 'send' in message.channel) {
+    await sendOrCreateQrisForChannel({
+      guild: message.guild,
+      store,
+      gData,
+      channel: message.channel as unknown as { id: string; send: (payload: Record<string, unknown>) => Promise<{ id: string }> },
+      userId: message.author.id,
+      ctx,
+    });
+    return;
+  }
+
+  // 3. AutoMod (exempts Administrator, ManageMessages, and configured Mod Role)
+  const exempt =
+    !member ||
+    member.permissions.has(PermissionFlagsBits.Administrator) ||
+    member.permissions.has(PermissionFlagsBits.ManageMessages) ||
+    (Boolean(gData.modRoleId) && member.roles.cache.has(gData.modRoleId));
+
+  if (!exempt) {
+    let triggeredRule: AutoModRuleKey | null = null;
+    let ruleReason = '';
+
+    if (gData.autoMod.inviteFilter && /(discord\.gg|discord\.com\/invite)\/[a-zA-Z0-9-]+/i.test(content)) {
+      triggeredRule = 'inviteFilter';
+      ruleReason = 'Mengirim link invite Discord';
+    } else if (gData.autoMod.antiLink && /(https?:\/\/|www\.)\S+/i.test(content)) {
+      triggeredRule = 'antiLink';
+      ruleReason = 'Mengirim link eksternal';
+    } else if (gData.autoMod.mentionSpam && message.mentions.users.size + message.mentions.roles.size >= 5) {
+      triggeredRule = 'mentionSpam';
+      ruleReason = 'Mention spam (5+ mention)';
+    } else if (gData.autoMod.antiSpam) {
+      const key = `${message.guild.id}:${message.author.id}`;
+      const now = Date.now();
+      const timestamps = (spamWindow.get(key) ?? []).filter((t) => now - t < 5000);
+      timestamps.push(now);
+      spamWindow.set(key, timestamps);
+      if (timestamps.length > 4) {
+        triggeredRule = 'antiSpam';
+        ruleReason = 'Spam pesan cepat (>4 pesan dalam 5 detik)';
+      }
+    }
+
+    if (triggeredRule) {
+      await message.delete().catch(() => undefined);
+      if (triggeredRule === 'antiSpam' && 'send' in message.channel) {
+        const warnMsg = await message.channel
+          .send({
+            content: `<@${message.author.id}> Jangan spam chat ya sayang🥰`,
+            allowedMentions: { users: [message.author.id], parse: [] },
+          })
+          .catch(() => null);
+        if (warnMsg) setTimeout(() => void warnMsg.delete().catch(() => undefined), 5000);
+      }
+
+      const punishment = gData.autoMod.punishments[triggeredRule];
+      try {
+        if (punishment === 'timeout' && member.moderatable) {
+          await member.timeout(10 * 60 * 1000, `AutoMod: ${ruleReason}`);
+        } else if (punishment === 'kick' && member.kickable) {
+          await member.kick(`AutoMod: ${ruleReason}`);
+        } else if (punishment === 'ban' && member.bannable) {
+          await member.ban({ reason: `AutoMod: ${ruleReason}` });
+        } else {
+          const list = gData.warnings[member.id] ?? [];
+          list.push({
+            id: crypto.randomUUID().slice(0, 8),
+            moderatorId: client.user?.id ?? 'automod',
+            reason: `AutoMod: ${ruleReason}`,
+            timestamp: Date.now(),
+          });
+          gData.warnings[member.id] = list;
+        }
+      } catch {
+        // Hierarchy prevented punishment
+      }
+
+      await recordModCase(message.guild, gData, store, {
+        action: 'automod',
+        targetId: message.author.id,
+        targetTag: message.author.tag,
+        moderatorId: client.user?.id ?? 'automod',
+        moderatorTag: client.user?.tag ?? 'Vienna AutoMod',
+        reason: `${ruleReason} → ${punishment}`,
+      });
+      ctx.pushLog('mod', `AutoMod: ${ruleReason}`, `${message.author.tag} (${punishment})`);
+      return;
+    }
+  }
+
+  // 4. Custom Prefix Commands & Auto-Responder
+  const prefix = store.settings.prefix;
+  if (content.startsWith(prefix)) {
+    const withoutPrefix = content.slice(prefix.length).trim();
+    const [rawTrigger] = withoutPrefix.split(/\s+/);
+    const trigger = (rawTrigger ?? '').toLowerCase();
+
+    if (trigger === 'ping') {
+      const wsPing = Math.max(0, Math.round(client.ws.ping));
+      await message.reply(`Pong! Latensi ${wsPing}ms · Uptime ${ctx.getUptimeString()}`).catch(() => undefined);
+      ctx.pushLog('command', `${prefix}ping oleh ${message.author.tag}`, `${wsPing}ms`);
+      return;
+    }
+
+    if (trigger === 'help') {
+      const active = store.commands.filter((c) => c.enabled);
+      const list = active.map((c) => `\`${prefix}${c.trigger}\` — ${c.description}`).join('\n');
+      await message
+        .reply(list ? `**Custom Commands:**\n${list}` : 'Gunakan `/help` untuk daftar perintah lengkap.')
+        .catch(() => undefined);
+      return;
+    }
+
+    if (trigger === 'invites') {
+      const targetUser = message.mentions.users.first() ?? message.author;
+      const total = gData.inviteCounts[targetUser.id] ?? 0;
+      await message
+        .reply({
+          content: `✿ **Total Invite <@${targetUser.id}>:** **${total}** undangan tercatat.`,
+          allowedMentions: { parse: [] },
+        })
+        .catch(() => undefined);
+      return;
+    }
+
+    const custom = store.commands.find((c) => c.enabled && c.trigger.toLowerCase() === trigger);
+    if (custom) {
+      custom.usageCount += 1;
+      saveStore(store);
+      if (custom.isEmbed) {
+        const embed = new EmbedBuilder()
+          .setColor(parseHexColor(custom.embedColor))
+          .setDescription(custom.response);
+        await message.reply({ embeds: [embed] }).catch(() => undefined);
+      } else {
+        await message.reply({ content: custom.response }).catch(() => undefined);
+      }
+      ctx.pushLog('command', `${prefix}${custom.trigger} oleh ${message.author.tag}`, message.guild.name);
+      return;
+    }
+  }
+
+  const lowered = content.toLowerCase();
+  for (const rule of store.autoResponders) {
+    if (!rule.enabled || !rule.keyword.trim()) continue;
+    const kw = rule.keyword.trim().toLowerCase();
+    const matched =
+      (rule.matchType === 'exact' && lowered === kw) ||
+      (rule.matchType === 'startsWith' && lowered.startsWith(kw)) ||
+      (rule.matchType === 'contains' && lowered.includes(kw));
+    if (matched) {
+      rule.hitCount += 1;
+      saveStore(store);
+      await message.reply({ content: rule.reply }).catch(() => undefined);
+      ctx.pushLog('auto_reply', `Auto-reply "${rule.keyword}"`, `Untuk ${message.author.tag}`);
+      break;
+    }
+  }
+}
+
+export async function handleInteractionCreate(
+  client: Client,
+  interaction: Interaction,
+  ctx: RuntimeContext
+): Promise<void> {
+  try {
+    if (interaction.isChatInputCommand()) {
+      await handleSlashCommand(client, interaction, ctx);
+      return;
+    }
+    if (interaction.isButton()) {
+      await handleButton(client, interaction, ctx);
+      return;
+    }
+    if (interaction.isModalSubmit()) {
+      await handleModalSubmit(client, interaction, ctx);
+      return;
+    }
+    if (interaction.isChannelSelectMenu()) {
+      await handleChannelSelect(client, interaction, ctx);
+      return;
+    }
+    if (interaction.isRoleSelectMenu()) {
+      await handleRoleSelect(interaction, ctx);
+      return;
+    }
+    if (interaction.isStringSelectMenu()) {
+      await handleStringSelect(interaction, ctx);
+    }
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : 'Terjadi error interaksi';
+    ctx.pushLog('error', 'Error interaksi Discord', msg);
+    if (interaction.isRepliable()) {
+      if (interaction.deferred && !interaction.replied) {
+        await interaction
+          .editReply({ content: `Terjadi kesalahan: ${msg}` })
+          .catch(() => undefined);
+      } else if (!interaction.replied && !interaction.deferred) {
+        await interaction
+          .reply({ content: `Terjadi kesalahan: ${msg}`, flags: MessageFlags.Ephemeral })
+          .catch(() => undefined);
+      }
+    }
+  }
+}
+
+export async function handleSlashCommand(
+  client: Client,
+  interaction: ChatInputCommandInteraction,
+  ctx: RuntimeContext
+): Promise<void> {
+  const store = ctx.getStore();
+
+  if (interaction.commandName === 'ping') {
+    const wsPing = Math.max(0, Math.round(client.ws.ping));
+    const embed = new EmbedBuilder()
+      .setColor(0x4f46e5)
+      .setTitle('Status Bot 24/7')
+      .addFields(
+        { name: 'Latensi Gateway', value: `${wsPing} ms`, inline: true },
+        { name: 'Uptime Aktif', value: ctx.getUptimeString(), inline: true }
+      )
+      .setTimestamp();
+    await interaction.reply({ embeds: [embed] });
+    ctx.pushLog('slash', `/ping oleh ${interaction.user.tag}`, `${wsPing}ms`);
+    return;
+  }
+
+  if (interaction.commandName === 'help') {
+    const embed = new EmbedBuilder()
+      .setColor(0x0ea5e9)
+      .setTitle('Panduan Perintah Vienna Bot')
+      .addFields(
+        { name: 'Utilitas', value: '`/ping`, `/help`, `/serverinfo`, `/userinfo`, `/poll`, `/say`' },
+        { name: 'Panel & Setup', value: '`/set welcome`, `/set ticket`, `/set verify`, `/set order`, `/panel verif`, `/reset verif`, `/inviter`' },
+        { name: 'Store & Pengumuman', value: '`/pricelist`, `/announcement`, `/edit-pesan`, `/qrist`, `/acc payment`' },
+        { name: 'Moderasi & AutoMod', value: '`/warn`, `/warnings`, `/clear-warnings`, `/timeout`, `/untimeout`, `/kick`, `/ban`, `/unban`, `/modlogs`, `/case`, `/set-modlog`, `/set-modrole`, `/mod-config`, `/set-punishment`, `/hapus chat`' }
+      );
+    await interaction.reply({ embeds: [embed], flags: MessageFlags.Ephemeral });
+    return;
+  }
+
+  if (!interaction.guild) {
+    await interaction.reply({
+      content: 'Perintah ini hanya bisa dijalankan di dalam server Discord.',
+      flags: MessageFlags.Ephemeral,
+    });
+    return;
+  }
+
+  const guild = interaction.guild;
+  const gData = ensureGuildData(store, guild.id);
+  const member = interaction.member as GuildMember | null;
+
+  if (interaction.commandName === 'serverinfo') {
+    const embed = new EmbedBuilder()
+      .setColor(0x4f46e5)
+      .setTitle(guild.name)
+      .addFields(
+        { name: 'Total Member', value: `${guild.memberCount}`, inline: true },
+        { name: 'Boost Level', value: `Tier ${guild.premiumTier}`, inline: true },
+        { name: 'ID Server', value: guild.id, inline: true }
+      )
+      .setTimestamp(guild.createdAt);
+    await interaction.reply({ embeds: [embed] });
+    return;
+  }
+
+  if (interaction.commandName === 'userinfo') {
+    const target = interaction.options.getUser('target') ?? interaction.user;
+    const embed = new EmbedBuilder()
+      .setColor(0x6366f1)
+      .setTitle(target.tag)
+      .setThumbnail(target.displayAvatarURL())
+      .addFields(
+        { name: 'User ID', value: target.id, inline: true },
+        { name: 'Bot', value: target.bot ? 'Ya' : 'Tidak', inline: true }
+      );
+    await interaction.reply({ embeds: [embed] });
+    return;
+  }
+
+  if (interaction.commandName === 'poll') {
+    const q = interaction.options.getString('pertanyaan', true).slice(0, 240);
+    const o1 = interaction.options.getString('opsi1', true).slice(0, 200);
+    const o2 = interaction.options.getString('opsi2', true).slice(0, 200);
+    const embed = new EmbedBuilder()
+      .setColor(0x4f46e5)
+      .setTitle(q)
+      .setDescription(`1️⃣ ${o1}\n\n2️⃣ ${o2}`)
+      .setFooter({ text: `Dibuat oleh ${interaction.user.tag}` })
+      .setTimestamp();
+    const msg = await interaction.reply({ embeds: [embed], fetchReply: true });
+    await msg.react('1️⃣');
+    await msg.react('2️⃣');
+    return;
+  }
+
+  if (interaction.commandName === 'say') {
+    const pesan = interaction.options.getString('pesan', true).slice(0, 1800);
+    await interaction.reply({ content: 'Pesan dikirim.', flags: MessageFlags.Ephemeral });
+    if (interaction.channel && 'send' in interaction.channel) {
+      await interaction.channel.send({ content: pesan });
+    }
+    return;
+  }
+
+  // /set subcommands (Admin only)
+  if (interaction.commandName === 'set') {
+    if (!isBotAdmin(member, gData)) {
+      await interaction.reply({ content: 'Hanya Admin bot yang dapat menjalankan perintah ini.', flags: MessageFlags.Ephemeral });
+      return;
+    }
+    const sub = interaction.options.getSubcommand();
+
+    if (sub === 'welcome') {
+      const ch = interaction.options.getChannel('channel', true);
+      const judul = interaction.options.getString('judul')?.trim();
+      const deskripsi = interaction.options.getString('deskripsi')?.trim();
+
+      if (judul) {
+        const res = resolveCustomEmojiShortcodes(judul, client, guild);
+        if (res.unresolved.length > 0) {
+          await interaction.reply({
+            content: `Shortcode emoji tidak dikenali/ambigu: ${res.unresolved.join(', ')}. Gunakan kode penuh \`<:nama:id>\`.`,
+            flags: MessageFlags.Ephemeral,
+          });
+          return;
+        }
+        gData.welcomeTitle = res.text;
+      }
+      if (deskripsi) {
+        const res = resolveCustomEmojiShortcodes(deskripsi, client, guild);
+        if (res.unresolved.length > 0) {
+          await interaction.reply({
+            content: `Shortcode emoji tidak dikenali/ambigu: ${res.unresolved.join(', ')}.`,
+            flags: MessageFlags.Ephemeral,
+          });
+          return;
+        }
+        gData.welcomeDescription = res.text;
+      }
+      gData.welcomeChannelId = ch.id;
+      saveStore(store);
+      ctx.pushLog('welcome', `Welcome channel diatur ke #${ch.name}`, interaction.user.tag);
+      await interaction.reply({
+        content: `Channel welcome diatur ke <#${ch.id}>.`,
+        flags: MessageFlags.Ephemeral,
+      });
+      return;
+    }
+
+    if (sub === 'order') {
+      const ch = interaction.options.getChannel('channel', true);
+      gData.orderChannelId = ch.id;
+      saveStore(store);
+      await interaction.reply({
+        content: `Channel tombol ORDER pricelist diatur ke <#${ch.id}>.`,
+        flags: MessageFlags.Ephemeral,
+      });
+      return;
+    }
+
+    if (sub === 'verify') {
+      const ch = interaction.options.getChannel('channel', true);
+      const verifyRole = interaction.options.getRole('role', true);
+      const resetRole = interaction.options.getRole('reset_role', true);
+      gData.verify.channelId = ch.id;
+      gData.verify.verifyRoleId = verifyRole.id;
+      gData.verify.resetRoleId = resetRole.id;
+
+      const targetCh = guild.channels.cache.get(ch.id);
+      if (!targetCh || !targetCh.isTextBased()) {
+        await interaction.reply({ content: 'Channel tidak valid.', flags: MessageFlags.Ephemeral });
+        return;
+      }
+      const payload = await buildVerifyPanelPayload(client, guild, gData);
+      const sent = await targetCh.send(payload);
+      gData.verify.panelMessageId = sent.id;
+      saveStore(store);
+      ctx.pushLog('verify', `Panel verifikasi dipasang di #${ch.name}`, `Role: ${verifyRole.name}`);
+      await interaction.reply({
+        content: `Panel verifikasi dipasang di <#${ch.id}> dengan role <@&${verifyRole.id}> dan reset role <@&${resetRole.id}>.`,
+        flags: MessageFlags.Ephemeral,
+      });
+      return;
+    }
+
+    if (sub === 'ticket') {
+      const ch = interaction.options.getChannel('channel', true);
+      const wizardId = crypto.randomUUID().slice(0, 8);
+      ticketWizards.set(wizardId, {
+        userId: interaction.user.id,
+        guildId: guild.id,
+        panelChannelId: ch.id,
+        panelTitle: gData.ticket.panelTitle,
+        panelDescription: gData.ticket.panelDescription,
+        purchaseCategoryId: gData.ticket.purchaseCategoryId,
+        reportCategoryId: gData.ticket.reportCategoryId,
+        questionCategoryId: gData.ticket.questionCategoryId,
+        memberRoleId: gData.ticket.memberRoleId,
+        purchaseLogChannelId: gData.ticket.purchaseLogChannelId,
+        expiresAt: Date.now() + 10 * 60_000,
+      });
+
+      const modal = new ModalBuilder()
+        .setCustomId(`vienna_ticket_modal:${wizardId}`)
+        .setTitle('Setup Panel Tiket (Langkah 1/3)');
+      modal.addComponents(
+        new ActionRowBuilder<TextInputBuilder>().addComponents(
+          new TextInputBuilder()
+            .setCustomId('panel_title')
+            .setLabel('Judul Panel Tiket')
+            .setStyle(TextInputStyle.Short)
+            .setValue(gData.ticket.panelTitle.slice(0, 100))
+            .setRequired(true)
+        ),
+        new ActionRowBuilder<TextInputBuilder>().addComponents(
+          new TextInputBuilder()
+            .setCustomId('panel_desc')
+            .setLabel('Deskripsi Panel Tiket')
+            .setStyle(TextInputStyle.Paragraph)
+            .setValue(gData.ticket.panelDescription.slice(0, 1500))
+            .setRequired(true)
+        )
+      );
+      await interaction.showModal(modal);
+      return;
+    }
+  }
+
+  if (interaction.commandName === 'panel' && interaction.options.getSubcommand() === 'verif') {
+    if (!isBotAdmin(member, gData)) {
+      await interaction.reply({ content: 'Hanya Admin bot yang dapat menjalankan perintah ini.', flags: MessageFlags.Ephemeral });
+      return;
+    }
+    if (!gData.verify.channelId) {
+      await interaction.reply({ content: 'Jalankan `/set verify` terlebih dahulu.', flags: MessageFlags.Ephemeral });
+      return;
+    }
+    const ch =
+      guild.channels.cache.get(gData.verify.channelId) ??
+      (await guild.channels.fetch(gData.verify.channelId).catch(() => null));
+    if (!ch || !ch.isTextBased()) {
+      await interaction.reply({ content: 'Channel verifikasi tidak ditemukan.', flags: MessageFlags.Ephemeral });
+      return;
+    }
+    await interaction.deferReply({ flags: MessageFlags.Ephemeral });
+    const payload = await buildVerifyPanelPayload(client, guild, gData);
+    const msg = await ch.send(payload);
+    gData.verify.panelMessageId = msg.id;
+    saveStore(store);
+    ctx.pushLog('verify', `Panel verifikasi dikirim ulang ke #${ch.name}`, interaction.user.tag);
+    await interaction.editReply({ content: `Panel verifikasi dikirim ulang ke <#${ch.id}>.` });
+    return;
+  }
+
+  if (interaction.commandName === 'panel' && interaction.options.getSubcommand() === 'ticket') {
+    if (!isBotAdmin(member, gData)) {
+      await interaction.reply({ content: 'Hanya Admin bot yang dapat menjalankan perintah ini.', flags: MessageFlags.Ephemeral });
+      return;
+    }
+    if (!gData.ticket.panelChannelId) {
+      await interaction.reply({ content: 'Jalankan `/set ticket` terlebih dahulu.', flags: MessageFlags.Ephemeral });
+      return;
+    }
+    const ch =
+      guild.channels.cache.get(gData.ticket.panelChannelId) ??
+      (await guild.channels.fetch(gData.ticket.panelChannelId).catch(() => null));
+    if (!ch || !ch.isTextBased()) {
+      await interaction.reply({ content: 'Channel panel tiket tidak ditemukan.', flags: MessageFlags.Ephemeral });
+      return;
+    }
+    await interaction.deferReply({ flags: MessageFlags.Ephemeral });
+    const payload = await buildTicketPanelPayload(client, guild, gData);
+    const msg = await ch.send(payload);
+    gData.ticket.panelMessageId = msg.id;
+    saveStore(store);
+    ctx.pushLog('ticket', `Panel tiket dikirim ulang ke #${ch.name}`, interaction.user.tag);
+    await interaction.editReply({ content: `Panel Ticket Center dikirim ulang ke <#${ch.id}>.` });
+    return;
+  }
+
+  if (interaction.commandName === 'reset' && interaction.options.getSubcommand() === 'verif') {
+    const canReset =
+      isBotAdmin(member, gData) ||
+      (Boolean(gData.verify.resetRoleId) && Boolean(member?.roles.cache.has(gData.verify.resetRoleId)));
+    if (!canReset) {
+      await interaction.reply({ content: 'Anda tidak memiliki role untuk mereset verifikasi.', flags: MessageFlags.Ephemeral });
+      return;
+    }
+    const targetUser = interaction.options.getUser('anggota', true);
+    if (targetUser.bot) {
+      await interaction.reply({ content: 'Akun bot tidak dapat dipilih.', flags: MessageFlags.Ephemeral });
+      return;
+    }
+    const targetMember = await guild.members.fetch(targetUser.id).catch(() => null);
+    if (targetMember && gData.verify.verifyRoleId && targetMember.roles.cache.has(gData.verify.verifyRoleId)) {
+      try {
+        await targetMember.roles.remove(gData.verify.verifyRoleId, `Reset verif oleh ${interaction.user.tag}`);
+      } catch {
+        await interaction.reply({
+          content: 'Gagal mencabut role verifikasi. Pastikan role bot berada di atas role verifikasi.',
+          flags: MessageFlags.Ephemeral,
+        });
+        return;
+      }
+    }
+    delete gData.verifyRecords[targetUser.id];
+    saveStore(store);
+    ctx.pushLog('verify', `Reset verif untuk ${targetUser.tag}`, `Oleh ${interaction.user.tag}`);
+    await interaction.reply({
+      content: `Data verifikasi & cooldown <@${targetUser.id}> telah direset (nickname tidak diubah).`,
+      flags: MessageFlags.Ephemeral,
+    });
+    return;
+  }
+
+  if (interaction.commandName === 'inviter') {
+    if (!isBotAdmin(member, gData)) {
+      await interaction.reply({ content: 'Hanya Admin bot yang dapat mengatur inviter.', flags: MessageFlags.Ephemeral });
+      return;
+    }
+    const ch = interaction.options.getChannel('channel', true);
+    const modal = new ModalBuilder()
+      .setCustomId(`vienna_inviter_modal:${ch.id}`)
+      .setTitle('Template Pesan Inviter');
+    modal.addComponents(
+      new ActionRowBuilder<TextInputBuilder>().addComponents(
+        new TextInputBuilder()
+          .setCustomId('template')
+          .setLabel('Template ({user}, {userinvite}, {total})')
+          .setStyle(TextInputStyle.Paragraph)
+          .setValue(gData.inviterTemplate.slice(0, 1500))
+          .setRequired(true)
+      )
+    );
+    await interaction.showModal(modal);
+    return;
+  }
+
+  if (interaction.commandName === 'welcome') {
+    if (!isBotAdmin(member, gData)) {
+      await interaction.reply({ content: 'Hanya Admin bot yang dapat mengelola fitur Welcome.', flags: MessageFlags.Ephemeral });
+      return;
+    }
+    const sub = interaction.options.getSubcommand();
+    if (sub === 'toggle') {
+      const aktif = interaction.options.getBoolean('aktif', true);
+      store.settings.welcomeEnabled = aktif;
+      saveStore(store);
+      ctx.pushLog('welcome', `Welcome otomatis ${aktif ? 'diaktifkan' : 'dinonaktifkan'}`, interaction.user.tag);
+      await interaction.reply({
+        content: `Fitur Welcome otomatis sekarang **${aktif ? 'Aktif' : 'Nonaktif'}**.`,
+        flags: MessageFlags.Ephemeral,
+      });
+      return;
+    }
+
+    if (sub === 'test') {
+      const targetUser = interaction.options.getUser('anggota') ?? interaction.user;
+      const targetChannelId = gData.welcomeChannelId || store.settings.welcomeChannelId || interaction.channelId;
+      const targetCh =
+        guild.channels.cache.get(targetChannelId) ??
+        (await guild.channels.fetch(targetChannelId).catch(() => null)) ??
+        interaction.channel;
+      if (!targetCh || !targetCh.isTextBased() || !('send' in targetCh)) {
+        await interaction.reply({ content: 'Channel Welcome tidak ditemukan.', flags: MessageFlags.Ephemeral });
+        return;
+      }
+      if (typeof (interaction as unknown as { deferReply?: unknown }).deferReply === 'function') {
+        await interaction.deferReply({ flags: MessageFlags.Ephemeral });
+      }
+      const fetchedMember =
+        (await guild.members.fetch(targetUser.id).catch(() => null)) ??
+        ({
+          id: targetUser.id,
+          displayName: targetUser.username,
+          user: targetUser,
+          guild,
+        } as unknown as GuildMember);
+
+      const ok = await sendWelcomeForMember(client, fetchedMember, gData, store, targetCh, ctx);
+      const replyText = ok
+        ? `Pratinjau Welcome untuk <@${targetUser.id}> berhasil dikirim ke <#${targetCh.id}>.`
+        : 'Gagal mengirim pratinjau Welcome. Periksa izin bot atau URL background.';
+      if (interaction.deferred) {
+        await interaction.editReply({ content: replyText });
+      } else {
+        await interaction.reply({ content: replyText, flags: MessageFlags.Ephemeral });
+      }
+      return;
+    }
+  }
+
+  if (interaction.commandName === 'invites') {
+    const targetUser = interaction.options.getUser('anggota');
+    if (targetUser) {
+      const total = gData.inviteCounts[targetUser.id] ?? 0;
+      await interaction.reply({
+        content: `✿ **Total Invite <@${targetUser.id}>:** **${total}** undangan tercatat.`,
+        allowedMentions: { parse: [] },
+      });
+      return;
+    }
+
+    const ranking = Object.entries(gData.inviteCounts)
+      .filter(([, count]) => count > 0)
+      .sort((a, b) => b[1] - a[1])
+      .slice(0, 10);
+
+    const desc =
+      ranking.length > 0
+        ? ranking.map(([uid, count], idx) => `**${idx + 1}.** <@${uid}> — **${count}** invite`).join('\n')
+        : 'Belum ada data invite yang tercatat di server ini.';
+
+    const embed = new EmbedBuilder()
+      .setColor(0xc9a45c)
+      .setTitle(`୨୧ · Leaderboard Invite — ${guild.name}`)
+      .setDescription(desc)
+      .setTimestamp();
+
+    await interaction.reply({
+      embeds: [embed],
+      allowedMentions: { parse: [] },
+    });
+    return;
+  }
+
+  if (interaction.commandName === 'inviter-test') {
+    if (!isBotAdmin(member, gData)) {
+      await interaction.reply({ content: 'Hanya Admin bot yang dapat menjalankan perintah ini.', flags: MessageFlags.Ephemeral });
+      return;
+    }
+    const targetUser = interaction.options.getUser('anggota') ?? interaction.user;
+    const inviterUser = interaction.options.getUser('pengundang') ?? interaction.user;
+    const targetChannelId = gData.inviterChannelId || interaction.channelId;
+    const targetCh =
+      guild.channels.cache.get(targetChannelId) ??
+      (await guild.channels.fetch(targetChannelId).catch(() => null)) ??
+      interaction.channel;
+
+    if (!targetCh || !targetCh.isTextBased() || !('send' in targetCh)) {
+      await interaction.reply({ content: 'Channel Inviter Log tidak ditemukan.', flags: MessageFlags.Ephemeral });
+      return;
+    }
+
+    if (typeof (interaction as unknown as { deferReply?: unknown }).deferReply === 'function') {
+      await interaction.deferReply({ flags: MessageFlags.Ephemeral });
+    }
+
+    const previewTotal = gData.inviteCounts[inviterUser.id] ?? 1;
+    await sendInviterLogForMember(
+      client,
+      { id: targetUser.id, user: { tag: targetUser.tag }, guild },
+      gData,
+      inviterUser.id,
+      previewTotal,
+      targetCh,
+      ctx
+    );
+
+    const confirmText = `Contoh Inviter Log berhasil dikirim ke <#${targetCh.id}>.`;
+    if (interaction.deferred) {
+      await interaction.editReply({ content: confirmText });
+    } else {
+      await interaction.reply({ content: confirmText, flags: MessageFlags.Ephemeral });
+    }
+    return;
+  }
+
+  if (interaction.commandName === 'announcement') {
+    if (!isBotAdmin(member, gData)) {
+      await interaction.reply({ content: 'Hanya Admin bot yang dapat mengirim announcement.', flags: MessageFlags.Ephemeral });
+      return;
+    }
+    const ch = interaction.options.getChannel('channel', true);
+    const modal = new ModalBuilder()
+      .setCustomId(`vienna_announce_modal:${ch.id}`)
+      .setTitle('Form Announcement');
+    modal.addComponents(
+      new ActionRowBuilder<TextInputBuilder>().addComponents(
+        new TextInputBuilder()
+          .setCustomId('title')
+          .setLabel('Judul (opsional)')
+          .setStyle(TextInputStyle.Short)
+          .setRequired(false)
+      ),
+      new ActionRowBuilder<TextInputBuilder>().addComponents(
+        new TextInputBuilder()
+          .setCustomId('description')
+          .setLabel('Deskripsi (Markdown Discord)')
+          .setStyle(TextInputStyle.Paragraph)
+          .setRequired(false)
+      ),
+      new ActionRowBuilder<TextInputBuilder>().addComponents(
+        new TextInputBuilder()
+          .setCustomId('image_url')
+          .setLabel('URL Gambar HTTPS / Pinterest (opsional)')
+          .setStyle(TextInputStyle.Short)
+          .setRequired(false)
+      ),
+      new ActionRowBuilder<TextInputBuilder>().addComponents(
+        new TextInputBuilder()
+          .setCustomId('accent_color')
+          .setLabel('Warna HEX (contoh: #C9A45C)')
+          .setStyle(TextInputStyle.Short)
+          .setValue('#C9A45C')
+          .setRequired(false)
+      ),
+      new ActionRowBuilder<TextInputBuilder>().addComponents(
+        new TextInputBuilder()
+          .setCustomId('footer')
+          .setLabel('Footer kustom (opsional)')
+          .setStyle(TextInputStyle.Short)
+          .setRequired(false)
+      )
+    );
+    await interaction.showModal(modal);
+    return;
+  }
+
+  if (interaction.commandName === 'edit-pesan') {
+    if (!member?.permissions.has(PermissionFlagsBits.ManageGuild)) {
+      await interaction.reply({ content: 'Perintah ini khusus member dengan izin Manage Server.', flags: MessageFlags.Ephemeral });
+      return;
+    }
+    const select = new ActionRowBuilder<StringSelectMenuBuilder>().addComponents(
+      new StringSelectMenuBuilder()
+        .setCustomId('vienna_edit_pesan_select')
+        .setPlaceholder('Pilih template pesan yang ingin diubah')
+        .addOptions([
+          {
+            label: 'Payment Log',
+            description: 'Edit judul, isi, dan footer log pembelian sukses',
+            value: 'payment_log',
+          },
+        ])
+    );
+    await interaction.reply({
+      content: 'Pilih fitur pesan yang ingin diedit:',
+      components: [select],
+      flags: MessageFlags.Ephemeral,
+    });
+    return;
+  }
+
+  if (interaction.commandName === 'pricelist') {
+    if (!member?.permissions.has(PermissionFlagsBits.ManageGuild)) {
+      await interaction.reply({ content: 'Perintah ini khusus member dengan izin Manage Server.', flags: MessageFlags.Ephemeral });
+      return;
+    }
+    const modal = new ModalBuilder()
+      .setCustomId(`vienna_pricelist_modal:${interaction.channelId}`)
+      .setTitle('Buat Kartu Pricelist');
+    modal.addComponents(
+      new ActionRowBuilder<TextInputBuilder>().addComponents(
+        new TextInputBuilder()
+          .setCustomId('image_url')
+          .setLabel('URL Gambar HTTPS / Pinterest (opsional)')
+          .setStyle(TextInputStyle.Short)
+          .setRequired(false)
+      ),
+      new ActionRowBuilder<TextInputBuilder>().addComponents(
+        new TextInputBuilder()
+          .setCustomId('description')
+          .setLabel('Deskripsi Pricelist (Markdown Discord)')
+          .setStyle(TextInputStyle.Paragraph)
+          .setRequired(true)
+      )
+    );
+    await interaction.showModal(modal);
+    return;
+  }
+
+  if (interaction.commandName === 'qrist') {
+    if (!isBotAdmin(member, gData)) {
+      await interaction.reply({ content: 'Hanya Admin bot / Manage Server yang dapat membuat invoice QRIS.', flags: MessageFlags.Ephemeral });
+      return;
+    }
+    const modal = new ModalBuilder()
+      .setCustomId(`vienna_qris_modal:${interaction.channelId}`)
+      .setTitle('Buat Invoice QRIS');
+    modal.addComponents(
+      new ActionRowBuilder<TextInputBuilder>().addComponents(
+        new TextInputBuilder()
+          .setCustomId('product')
+          .setLabel('Nama Produk')
+          .setStyle(TextInputStyle.Short)
+          .setRequired(true)
+      ),
+      new ActionRowBuilder<TextInputBuilder>().addComponents(
+        new TextInputBuilder()
+          .setCustomId('price')
+          .setLabel('Nominal Harga (angka Rupiah, contoh: 50000)')
+          .setStyle(TextInputStyle.Short)
+          .setRequired(true)
+      )
+    );
+    await interaction.showModal(modal);
+    return;
+  }
+
+  if (interaction.commandName === 'acc' && interaction.options.getSubcommand() === 'payment') {
+    if (!isBotAdmin(member, gData)) {
+      await interaction.reply({ content: 'Hanya Admin bot yang dapat menyetujui pembayaran.', flags: MessageFlags.Ephemeral });
+      return;
+    }
+    const pendingInChannel = gData.invoices.filter(
+      (i) => i.channelId === interaction.channelId && i.status === 'pending'
+    );
+    if (pendingInChannel.length !== 1) {
+      await interaction.reply({
+        content:
+          pendingInChannel.length === 0
+            ? 'Tidak ada transaksi QRIS berstatus pending di channel ini.'
+            : `Ada ${pendingInChannel.length} transaksi pending di channel ini. Harus ada tepat 1 transaksi pending untuk disetujui.`,
+        flags: MessageFlags.Ephemeral,
+      });
+      return;
+    }
+
+    const inv = pendingInChannel[0];
+    inv.status = 'paid';
+    inv.updatedAt = Date.now();
+    saveStore(store);
+
+    const ch = interaction.channel;
+    if (ch && ch.isTextBased()) {
+      try {
+        const invMsg = await ch.messages.fetch(inv.invoiceMessageId);
+        const paidCard = new ContainerBuilder()
+          .setAccentColor(0x6f42c1)
+          .addTextDisplayComponents(new TextDisplayBuilder().setContent('## ୨୧ PAYMENT CONFIRMED'))
+          .addTextDisplayComponents(
+            new TextDisplayBuilder().setContent(
+              [
+                `**Barang:** ${inv.product}`,
+                `**Harga:** ${formatRupiah(inv.amount)}`,
+                '**Status:** Berhasil',
+                `**Referensi:** \`${inv.id}\``,
+              ].join('\n')
+            )
+          )
+          .addTextDisplayComponents(
+            new TextDisplayBuilder().setContent('-# BloomStore • Transaction Verified')
+          );
+        await invMsg.edit({
+          components: [paidCard],
+          attachments: [],
+          flags: MessageFlags.IsComponentsV2,
+          allowedMentions: { parse: [] },
+        });
+      } catch {
+        // Ignore if original invoice message deleted
+      }
+
+      if (inv.reviewMessageId) {
+        try {
+          const revMsg = await ch.messages.fetch(inv.reviewMessageId);
+          const revEmbed = new EmbedBuilder()
+            .setColor(0x16a34a)
+            .setTitle(`Bukti Disetujui • #${inv.ticketCode}`)
+            .setDescription(`Disetujui oleh <@${interaction.user.id}>`)
+            .setTimestamp(inv.updatedAt);
+          if (inv.proofUrl) revEmbed.setThumbnail(inv.proofUrl);
+          await revMsg.edit({ embeds: [revEmbed], components: [] });
+        } catch {
+          // Ignore
+        }
+      }
+    }
+
+    const buyerId = inv.buyerId ?? inv.submittedById;
+    await interaction.reply({
+      content:
+        '✅ Pembayaran Berhasil!\n\nTerima kasih telah berbelanja di Aurevien Empire ♡\n\nPembayaran kamu telah berhasil dikonfirmasi oleh admin. Pesananmu akan segera diproses. Silakan tunggu informasi selanjutnya di ticket ini.',
+      allowedMentions: { parse: [] },
+    });
+
+    const logChannelId = gData.ticket.purchaseLogChannelId || (process.env.PURCHASE_LOG_CHANNEL_ID ?? '').trim();
+    if (logChannelId) {
+      await sendPurchaseLogMessage({
+        client,
+        guild,
+        store,
+        gData,
+        channelId: logChannelId,
+        ticketCode: inv.ticketCode,
+        buyerId,
+        product: inv.product,
+        amount: inv.amount,
+        timestamp: inv.updatedAt,
+      }).catch(() => undefined);
+    }
+
+    ctx.pushLog('payment', `Pembayaran disetujui (#${inv.ticketCode})`, `${inv.product} · ${formatRupiah(inv.amount)}`);
+    return;
+  }
+
+  if (interaction.commandName === 'paymentlog') {
+    if (!isBotAdmin(member, gData)) {
+      await interaction.reply({ content: 'Hanya Admin bot yang dapat mengirim Purchase Log.', flags: MessageFlags.Ephemeral });
+      return;
+    }
+    const buyer = interaction.options.getUser('pembeli', true);
+    const item = interaction.options.getString('item', true).trim();
+    const total = interaction.options.getInteger('total', true);
+    const customCode = (interaction.options.getString('kode') ?? '').trim().toUpperCase();
+    const selectedChannel = interaction.options.getChannel('channel');
+
+    const logChannelId =
+      selectedChannel?.id ||
+      gData.ticket.purchaseLogChannelId ||
+      (process.env.PURCHASE_LOG_CHANNEL_ID ?? '').trim();
+    if (!logChannelId) {
+      await interaction.reply({
+        content: 'Channel Purchase Log belum diatur. Pilih opsi `channel` atau jalankan `/set ticket`.',
+        flags: MessageFlags.Ephemeral,
+      });
+      return;
+    }
+
+    const activeTicket = gData.activeTickets.find((t) => t.channelId === interaction.channelId);
+    const ticketCode =
+      customCode ||
+      activeTicket?.code.toUpperCase() ||
+      generateTicketCode(gData.usedTicketCodes).toUpperCase();
+    if (!gData.usedTicketCodes.includes(ticketCode)) {
+      gData.usedTicketCodes.push(ticketCode);
+      saveStore(store);
+    }
+
+    if (typeof (interaction as unknown as { deferReply?: unknown }).deferReply === 'function') {
+      await interaction.deferReply({ flags: MessageFlags.Ephemeral });
+    }
+
+    const sent = await sendPurchaseLogMessage({
+      client,
+      guild,
+      store,
+      gData,
+      channelId: logChannelId,
+      ticketCode,
+      buyerId: buyer.id,
+      product: item,
+      amount: total,
+      timestamp: Date.now(),
+    });
+
+    if (!sent) {
+      const msg = 'Gagal mengirim Purchase Log: channel tujuan tidak ditemukan atau bukan channel teks.';
+      if (interaction.deferred) {
+        await interaction.editReply({ content: msg });
+      } else {
+        await interaction.reply({ content: msg, flags: MessageFlags.Ephemeral });
+      }
+      return;
+    }
+
+    ctx.pushLog('payment', `Purchase Log #${ticketCode} dikirim`, `${item} · ${formatRupiah(total)}`);
+    const confirmText = `Kartu Purchase Log **#${ticketCode}** berhasil dikirim ke <#${sent.channelId}>.`;
+    if (interaction.deferred) {
+      await interaction.editReply({ content: confirmText });
+    } else {
+      await interaction.reply({ content: confirmText, flags: MessageFlags.Ephemeral });
+    }
+    return;
+  }
+
+  if (interaction.commandName === 'hapus' && interaction.options.getSubcommand() === 'chat') {
+    if (!isBotAdmin(member, gData)) {
+      await interaction.reply({ content: 'Hanya Admin bot yang dapat menjalankan perintah ini.', flags: MessageFlags.Ephemeral });
+      return;
+    }
+    const jumlah = interaction.options.getInteger('jumlah') ?? undefined;
+    await interaction.deferReply({ flags: MessageFlags.Ephemeral });
+    if (!interaction.channel) {
+      await interaction.editReply('Channel tidak ditemukan.');
+      return;
+    }
+    const { deleted, failed } = await purgeChannelMessages(interaction.channel, jumlah);
+    ctx.pushLog('mod', `/hapus chat oleh ${interaction.user.tag}`, `${deleted} dihapus, ${failed} gagal`);
+    await interaction.editReply(
+      failed > 0
+        ? `Selesai: ${deleted} pesan dihapus, ${failed} gagal dihapus. Jalankan ulang untuk mencoba lagi.`
+        : `Selesai: ${deleted} pesan berhasil dihapus.`
+    );
+    return;
+  }
+
+  // Moderation configuration & actions
+  if (interaction.commandName === 'set-modrole') {
+    const role = interaction.options.getRole('role', true);
+    gData.modRoleId = role.id;
+    saveStore(store);
+    await interaction.reply({ content: `Role moderator diatur ke <@&${role.id}>.`, flags: MessageFlags.Ephemeral });
+    return;
+  }
+
+  if (interaction.commandName === 'set-modlog') {
+    const ch = interaction.options.getChannel('channel', true);
+    gData.modLogChannelId = ch.id;
+    saveStore(store);
+    await interaction.reply({ content: `Channel modlog diatur ke <#${ch.id}>.`, flags: MessageFlags.Ephemeral });
+    return;
+  }
+
+  if (interaction.commandName === 'mod-config') {
+    const filter = interaction.options.getString('filter', true) as AutoModRuleKey;
+    const active = interaction.options.getBoolean('aktif', true);
+    gData.autoMod[filter] = active;
+    saveStore(store);
+    await interaction.reply({
+      content: `Filter AutoMod **${filter}** sekarang **${active ? 'Aktif' : 'Nonaktif'}**.`,
+      flags: MessageFlags.Ephemeral,
+    });
+    return;
+  }
+
+  if (interaction.commandName === 'set-punishment') {
+    const filter = interaction.options.getString('filter', true) as AutoModRuleKey;
+    const hukuman = interaction.options.getString('hukuman', true) as PunishmentType;
+    gData.autoMod.punishments[filter] = hukuman;
+    saveStore(store);
+    await interaction.reply({
+      content: `Hukuman AutoMod untuk **${filter}** diatur ke **${hukuman}**.`,
+      flags: MessageFlags.Ephemeral,
+    });
+    return;
+  }
+
+  const modCommands = ['warn', 'warnings', 'clear-warnings', 'timeout', 'untimeout', 'kick', 'ban', 'unban', 'modlogs', 'case'];
+  if (modCommands.includes(interaction.commandName)) {
+    if (!isBotModerator(member, gData) && !member?.permissions.has(PermissionFlagsBits.ModerateMembers)) {
+      await interaction.reply({ content: 'Anda tidak memiliki izin moderator.', flags: MessageFlags.Ephemeral });
+      return;
+    }
+
+    if (interaction.commandName === 'warn') {
+      const target = interaction.options.getUser('anggota', true);
+      const rawReason = interaction.options.getString('alasan', true);
+      const res = resolveCustomEmojiShortcodes(rawReason, client, guild);
+      if (res.unresolved.length > 0) {
+        await interaction.reply({
+          content: `Shortcode emoji tidak dikenali: ${res.unresolved.join(', ')}`,
+          flags: MessageFlags.Ephemeral,
+        });
+        return;
+      }
+      const list = gData.warnings[target.id] ?? [];
+      list.push({
+        id: crypto.randomUUID().slice(0, 8),
+        moderatorId: interaction.user.id,
+        reason: res.text,
+        timestamp: Date.now(),
+      });
+      gData.warnings[target.id] = list;
+      const modCase = await recordModCase(guild, gData, store, {
+        action: 'warn',
+        targetId: target.id,
+        targetTag: target.tag,
+        moderatorId: interaction.user.id,
+        moderatorTag: interaction.user.tag,
+        reason: res.text,
+      });
+      await interaction.reply(`Case #${modCase.caseNumber}: <@${target.id}> diberi peringatan. (${res.text})`);
+      return;
+    }
+
+    if (interaction.commandName === 'warnings') {
+      const target = interaction.options.getUser('anggota', true);
+      const list = gData.warnings[target.id] ?? [];
+      if (list.length === 0) {
+        await interaction.reply({ content: `${target.tag} tidak memiliki peringatan aktif.`, flags: MessageFlags.Ephemeral });
+        return;
+      }
+      const desc = list.map((w, idx) => `${idx + 1}. ${w.reason} (${formatWibDate(w.timestamp)})`).join('\n');
+      const embed = new EmbedBuilder().setColor(0xf59e0b).setTitle(`Warnings • ${target.tag}`).setDescription(desc.slice(0, 4000));
+      await interaction.reply({ embeds: [embed], flags: MessageFlags.Ephemeral });
+      return;
+    }
+
+    if (interaction.commandName === 'clear-warnings') {
+      const target = interaction.options.getUser('anggota', true);
+      delete gData.warnings[target.id];
+      saveStore(store);
+      await interaction.reply({ content: `Semua warning aktif milik ${target.tag} dibersihkan (riwayat case tetap tersimpan).`, flags: MessageFlags.Ephemeral });
+      return;
+    }
+
+    if (interaction.commandName === 'timeout') {
+      const target = interaction.options.getUser('anggota', true);
+      const minutes = interaction.options.getInteger('menit', true);
+      const reason = interaction.options.getString('alasan') ?? 'Tanpa alasan';
+      const targetMember = await guild.members.fetch(target.id);
+      const actorMember = member ?? (await guild.members.fetch(interaction.user.id).catch(() => null));
+      if (
+        actorMember &&
+        guild.ownerId !== interaction.user.id &&
+        targetMember.roles?.highest?.comparePositionTo &&
+        actorMember.roles?.highest &&
+        targetMember.roles.highest.comparePositionTo(actorMember.roles.highest) >= 0
+      ) {
+        await interaction.reply({
+          content: 'Role target harus lebih rendah dari role Anda untuk menjalankan timeout.',
+          flags: MessageFlags.Ephemeral,
+        });
+        return;
+      }
+      if ('moderatable' in targetMember && targetMember.moderatable === false) {
+        await interaction.reply({
+          content: 'Bot tidak dapat men-timeout member ini karena hierarki role.',
+          flags: MessageFlags.Ephemeral,
+        });
+        return;
+      }
+      await targetMember.timeout(minutes * 60_000, reason);
+      const modCase = await recordModCase(guild, gData, store, {
+        action: 'timeout',
+        targetId: target.id,
+        targetTag: target.tag,
+        moderatorId: interaction.user.id,
+        moderatorTag: interaction.user.tag,
+        reason: `${minutes} menit — ${reason}`,
+      });
+      await interaction.reply(`Case #${modCase.caseNumber}: <@${target.id}> di-timeout selama ${minutes} menit.`);
+      return;
+    }
+
+    if (interaction.commandName === 'untimeout') {
+      const target = interaction.options.getUser('anggota', true);
+      const reason = interaction.options.getString('alasan') ?? 'Timeout dicabut';
+      const targetMember = await guild.members.fetch(target.id);
+      await targetMember.timeout(null, reason);
+      const modCase = await recordModCase(guild, gData, store, {
+        action: 'untimeout',
+        targetId: target.id,
+        targetTag: target.tag,
+        moderatorId: interaction.user.id,
+        moderatorTag: interaction.user.tag,
+        reason,
+      });
+      await interaction.reply(`Case #${modCase.caseNumber}: Timeout <@${target.id}> dicabut.`);
+      return;
+    }
+
+    if (interaction.commandName === 'kick') {
+      const target = interaction.options.getUser('anggota', true);
+      const reason = interaction.options.getString('alasan') ?? 'Tanpa alasan';
+      const targetMember = await guild.members.fetch(target.id);
+      await targetMember.kick(reason);
+      const modCase = await recordModCase(guild, gData, store, {
+        action: 'kick',
+        targetId: target.id,
+        targetTag: target.tag,
+        moderatorId: interaction.user.id,
+        moderatorTag: interaction.user.tag,
+        reason,
+      });
+      await interaction.reply(`Case #${modCase.caseNumber}: ${target.tag} dikeluarkan dari server.`);
+      return;
+    }
+
+    if (interaction.commandName === 'ban') {
+      const target = interaction.options.getUser('anggota', true);
+      const reason = interaction.options.getString('alasan') ?? 'Tanpa alasan';
+      await guild.members.ban(target.id, { reason });
+      const modCase = await recordModCase(guild, gData, store, {
+        action: 'ban',
+        targetId: target.id,
+        targetTag: target.tag,
+        moderatorId: interaction.user.id,
+        moderatorTag: interaction.user.tag,
+        reason,
+      });
+      await interaction.reply(`Case #${modCase.caseNumber}: ${target.tag} diblokir dari server.`);
+      return;
+    }
+
+    if (interaction.commandName === 'unban') {
+      const userId = interaction.options.getString('user_id', true).trim();
+      const reason = interaction.options.getString('alasan') ?? 'Unban';
+      await guild.members.unban(userId, reason);
+      const modCase = await recordModCase(guild, gData, store, {
+        action: 'unban',
+        targetId: userId,
+        targetTag: userId,
+        moderatorId: interaction.user.id,
+        moderatorTag: interaction.user.tag,
+        reason,
+      });
+      await interaction.reply(`Case #${modCase.caseNumber}: Ban untuk ${userId} dicabut.`);
+      return;
+    }
+
+    if (interaction.commandName === 'modlogs') {
+      const target = interaction.options.getUser('anggota');
+      const items = target
+        ? gData.modCases.filter((c) => c.targetId === target.id).slice(0, 10)
+        : gData.modCases.slice(0, 10);
+      if (items.length === 0) {
+        await interaction.reply({ content: 'Belum ada riwayat kasus moderasi.', flags: MessageFlags.Ephemeral });
+        return;
+      }
+      const desc = items
+        .map((c) => `**#${c.caseNumber}** [${c.action.toUpperCase()}] ${c.targetTag} — ${c.reason}`)
+        .join('\n');
+      const embed = new EmbedBuilder().setColor(0x6366f1).setTitle('Moderation Logs').setDescription(desc);
+      await interaction.reply({ embeds: [embed], flags: MessageFlags.Ephemeral });
+      return;
+    }
+
+    if (interaction.commandName === 'case') {
+      const num = interaction.options.getInteger('nomor', true);
+      const found = gData.modCases.find((c) => c.caseNumber === num);
+      if (!found) {
+        await interaction.reply({ content: `Case #${num} tidak ditemukan.`, flags: MessageFlags.Ephemeral });
+        return;
+      }
+      const embed = new EmbedBuilder()
+        .setColor(0x6366f1)
+        .setTitle(`Case #${found.caseNumber} • ${found.action.toUpperCase()}`)
+        .addFields(
+          { name: 'Member', value: `${found.targetTag} (${found.targetId})`, inline: true },
+          { name: 'Moderator', value: found.moderatorTag, inline: true },
+          { name: 'Alasan', value: found.reason }
+        )
+        .setTimestamp(found.timestamp);
+      await interaction.reply({ embeds: [embed], flags: MessageFlags.Ephemeral });
+    }
+  }
+}
+
+export async function handleButton(
+  client: Client,
+  interaction: ButtonInteraction,
+  ctx: RuntimeContext
+): Promise<void> {
+  if (!interaction.guild) return;
+  const store = ctx.getStore();
+  const guild = interaction.guild;
+  const gData = ensureGuildData(store, guild.id);
+  const rawMember = interaction.member as GuildMember | null;
+  const cachedMember = guild.members?.cache?.get?.(interaction.user.id) ?? null;
+  const member =
+    rawMember && 'roles' in rawMember && rawMember.roles && 'cache' in (rawMember.roles as unknown as Record<string, unknown>)
+      ? rawMember
+      : cachedMember ?? rawMember;
+
+  if (interaction.customId === 'vienna_verify_open' || interaction.customId.startsWith('verify:')) {
+    const existing = gData.verifyRecords[interaction.user.id];
+    const legacyRoleId = interaction.customId.startsWith('verify:')
+      ? interaction.customId.slice('verify:'.length).trim()
+      : '';
+    const verifyRoleId = gData.verify.verifyRoleId || legacyRoleId;
+
+    if (existing && existing.leftAt !== null) {
+      if (Date.now() - existing.leftAt <= 20 * DAY_MS) {
+        const deferred = await deferEphemeralSafe(interaction);
+        if (member && verifyRoleId && member.roles && 'add' in member.roles) {
+          await member.roles.add(verifyRoleId, 'Restore verifikasi (kembali <=20 hari)');
+        }
+        existing.leftAt = null;
+        saveStore(store);
+        await replyOrEditSafe(
+          interaction,
+          {
+            content: `Selamat datang kembali! Role verifikasi Anda telah dipulihkan berdasarkan identitas tersimpan (**${existing.chosenName}**).`,
+            flags: MessageFlags.Ephemeral,
+          },
+          deferred
+        );
+        return;
+      }
+      delete gData.verifyRecords[interaction.user.id];
+      saveStore(store);
+    } else if (
+      existing &&
+      member &&
+      verifyRoleId &&
+      memberHasRole(member, verifyRoleId) &&
+      Date.now() - existing.lastNameChangeAt < 30 * DAY_MS
+    ) {
+      const daysLeft = Math.ceil((30 * DAY_MS - (Date.now() - existing.lastNameChangeAt)) / DAY_MS);
+      await interaction.reply({
+        content: `Anda sudah terverifikasi. Perubahan nama berikutnya tersedia dalam **${daysLeft} hari**.`,
+        flags: MessageFlags.Ephemeral,
+      });
+      return;
+    }
+
+    const modal = new ModalBuilder()
+      .setCustomId('vienna_verify_modal')
+      .setTitle('Verifikasi Member');
+    modal.addComponents(
+      new ActionRowBuilder<TextInputBuilder>().addComponents(
+        new TextInputBuilder()
+          .setCustomId('nickname')
+          .setLabel('Nama panggilan server baru (maks 32 huruf)')
+          .setStyle(TextInputStyle.Short)
+          .setMaxLength(32)
+          .setRequired(true)
+      )
+    );
+    await interaction.showModal(modal);
+    return;
+  }
+
+  const ticketType = parseTicketButtonType(interaction.customId);
+  if (ticketType) {
+    const deferred = await deferEphemeralSafe(interaction);
+    const type: TicketType = ticketType;
+
+    const isMemberRestricted =
+      Boolean(gData.ticket.memberRoleId) &&
+      memberHasRole(member, gData.ticket.memberRoleId) &&
+      !isBotAdmin(member, gData);
+
+    if (isMemberRestricted) {
+      const existingActive = gData.activeTickets.find((t) => t.userId === interaction.user.id);
+      if (existingActive) {
+        await replyOrEditSafe(
+          interaction,
+          {
+            content: `Anda masih memiliki 1 tiket aktif di <#${existingActive.channelId}>. Tutup tiket tersebut terlebih dahulu sebelum membuka tiket baru.`,
+            flags: MessageFlags.Ephemeral,
+          },
+          deferred
+        );
+        return;
+      }
+    }
+
+    const code = generateTicketCode(gData.usedTicketCodes);
+    gData.usedTicketCodes.push(code);
+    const slug = interaction.user.username.toLowerCase().replace(/[^a-z0-9]/g, '').slice(0, 12) || 'user';
+    const chName = `${type}-${slug}-${code}`;
+    const parentId =
+      type === 'purchase'
+        ? gData.ticket.purchaseCategoryId
+        : type === 'report'
+          ? gData.ticket.reportCategoryId
+          : gData.ticket.questionCategoryId;
+
+    const botUserId = client.user?.id ?? guild.client?.user?.id;
+    const permissionOverwrites = [
+      { id: guild.roles.everyone.id, deny: [PermissionFlagsBits.ViewChannel] },
+      {
+        id: interaction.user.id,
+        allow: [
+          PermissionFlagsBits.ViewChannel,
+          PermissionFlagsBits.SendMessages,
+          PermissionFlagsBits.AttachFiles,
+          PermissionFlagsBits.ReadMessageHistory,
+        ],
+      },
+      ...(botUserId
+        ? [
+            {
+              id: botUserId,
+              allow: [
+                PermissionFlagsBits.ViewChannel,
+                PermissionFlagsBits.SendMessages,
+                PermissionFlagsBits.ManageChannels,
+                PermissionFlagsBits.AttachFiles,
+              ],
+            },
+          ]
+        : []),
+    ];
+    if (gData.adminRoleId) {
+      permissionOverwrites.push({
+        id: gData.adminRoleId,
+        allow: [
+          PermissionFlagsBits.ViewChannel,
+          PermissionFlagsBits.SendMessages,
+          PermissionFlagsBits.ReadMessageHistory,
+          PermissionFlagsBits.ManageMessages,
+        ],
+      });
+    }
+
+    let ticketChannel;
+    try {
+      ticketChannel = await guild.channels.create({
+        name: chName,
+        type: ChannelType.GuildText,
+        parent: parentId || undefined,
+        permissionOverwrites,
+      });
+    } catch (err) {
+      if (!parentId) throw err;
+      ticketChannel = await guild.channels.create({
+        name: chName,
+        type: ChannelType.GuildText,
+        permissionOverwrites,
+      });
+    }
+
+    gData.activeTickets.push({
+      code,
+      channelId: ticketChannel.id,
+      userId: interaction.user.id,
+      username: interaction.user.username,
+      type,
+      createdAt: Date.now(),
+    });
+    saveStore(store);
+
+    const ticketLabel = type === 'purchase' ? 'Purchase' : type === 'report' ? 'Report' : 'Question';
+    const ticketEmoji = type === 'purchase' ? '🛒' : type === 'report' ? '❗' : '❔';
+
+    if (type === 'purchase') {
+      const selectedInfo = extractPricelistInfo(interaction, gData);
+      const selectedProd = selectedInfo.matchedProduct;
+      const productCode = selectedProd?.code ?? '';
+      const productName = selectedProd?.name ?? selectedInfo.name ?? `Order Tiket #${code}`;
+      const productPrice = selectedProd?.price ?? selectedInfo.price ?? 0;
+      const invoiceLabel = productCode ? `${productName} [${productCode}]` : productName;
+
+      const invoiceId = crypto.randomUUID().slice(0, 8);
+      const newInv: QrisInvoice = {
+        id: invoiceId,
+        ticketCode: code,
+        channelId: ticketChannel.id,
+        invoiceMessageId: '',
+        reviewMessageId: null,
+        buyerId: interaction.user.id,
+        submittedById: null,
+        product: invoiceLabel,
+        amount: productPrice,
+        proofUrl: null,
+        status: 'unpaid',
+        createdAt: Date.now(),
+        updatedAt: Date.now(),
+      };
+      gData.invoices.unshift(newInv);
+
+      const welcomeCard = buildPurchaseWelcomeCard({
+        userId: interaction.user.id,
+        ticketCode: code,
+        productName,
+        productCode,
+        amount: productPrice,
+        invoiceId,
+        products: gData.products,
+      });
+      const sentWelcome = await ticketChannel.send({
+        components: [welcomeCard],
+        flags: MessageFlags.IsComponentsV2,
+        allowedMentions: { users: [interaction.user.id], parse: [] },
+      });
+      newInv.invoiceMessageId = sentWelcome.id;
+      saveStore(store);
+
+      ctx.pushLog(
+        'ticket',
+        selectedInfo.name ? `Tiket #${code} (${type} · ${invoiceLabel}) dibuka` : `Tiket #${code} (${type}) dibuka`,
+        interaction.user.tag
+      );
+      await replyOrEditSafe(
+        interaction,
+        {
+          content: `Tiket Anda berhasil dibuat di <#${ticketChannel.id}>.`,
+          flags: MessageFlags.Ephemeral,
+        },
+        deferred
+      );
+
+      if (typeof interaction.user.send === 'function') {
+        void interaction.user
+          .send(`Tiket **${type.toUpperCase()}** Anda (#${code}) telah dibuka di **${guild.name}**: ${ticketChannel.url}`)
+          .catch(() => undefined);
+      }
+      return;
+    }
+
+    const closeRow = new ActionRowBuilder<ButtonBuilder>().addComponents(
+      new ButtonBuilder()
+        .setCustomId(`vienna_ticket_close:${code}`)
+        .setLabel('Close Ticket (Admin)')
+        .setEmoji('🔒')
+        .setStyle(ButtonStyle.Danger)
+    );
+    const welcomeDesc = `Halo <@${interaction.user.id}>, silakan jelaskan kebutuhanmu. Staff kami akan segera membantu ,`;
+    const welcomeCard = buildTextContainer({
+      title: `${ticketEmoji} Ticket ${ticketLabel}`,
+      description: welcomeDesc,
+      footer: 'Channel ini hanya dapat dilihat oleh pembuat ticket, Admin ticket, dan bot.',
+      actionRows: [closeRow],
+    });
+    await ticketChannel.send({
+      components: [welcomeCard],
+      flags: MessageFlags.IsComponentsV2,
+      allowedMentions: { users: [interaction.user.id], parse: [] },
+    });
+
+    ctx.pushLog('ticket', `Tiket #${code} (${type}) dibuka`, interaction.user.tag);
+    await replyOrEditSafe(
+      interaction,
+      {
+        content: `Tiket Anda berhasil dibuat di <#${ticketChannel.id}>.`,
+        flags: MessageFlags.Ephemeral,
+      },
+      deferred
+    );
+
+    if (typeof interaction.user.send === 'function') {
+      void interaction.user
+        .send(`Tiket **${type.toUpperCase()}** Anda (#${code}) telah dibuka di **${guild.name}**: ${ticketChannel.url}`)
+        .catch(() => undefined);
+    }
+    return;
+  }
+
+  if (interaction.customId.startsWith('vienna_ticket_qris:')) {
+    const invoiceId = interaction.customId.slice('vienna_ticket_qris:'.length).trim();
+    const inv = gData.invoices.find((i) => i.id === invoiceId);
+    if (inv && inv.buyerId && inv.buyerId !== interaction.user.id && !isBotAdmin(member, gData)) {
+      await interaction.reply({ content: 'Tombol QRIS tiket ini khusus pemilik tiket atau Admin.', flags: MessageFlags.Ephemeral });
+      return;
+    }
+    const ch = interaction.channel;
+    if (!ch || !ch.isTextBased() || !('send' in ch)) {
+      await interaction.reply({ content: 'Channel tiket tidak ditemukan.', flags: MessageFlags.Ephemeral });
+      return;
+    }
+    const deferred = await deferEphemeralSafe(interaction);
+    const sentInv = await sendOrCreateQrisForChannel({
+      guild,
+      store,
+      gData,
+      channel: ch as unknown as { id: string; send: (payload: Record<string, unknown>) => Promise<{ id: string }> },
+      userId: interaction.user.id,
+      preferredInvoiceId: invoiceId,
+      ctx,
+    });
+    await replyOrEditSafe(
+      interaction,
+      {
+        content: `Kode pembayaran **QRIS** untuk **#${sentInv.ticketCode}** (${sentInv.product}) telah dikirim di channel ini.`,
+        flags: MessageFlags.Ephemeral,
+      },
+      deferred
+    );
+    return;
+  }
+
+  if (interaction.customId.startsWith('ticket:cancel:')) {
+    await interaction.reply({ content: 'Penutupan tiket dibatalkan.', flags: MessageFlags.Ephemeral });
+    return;
+  }
+
+  if (
+    interaction.customId.startsWith('vienna_ticket_close:') ||
+    interaction.customId.startsWith('ticket:close:') ||
+    interaction.customId.startsWith('ticket:confirm:')
+  ) {
+    if (!isBotAdmin(member, gData)) {
+      await interaction.reply({ content: 'Hanya Admin yang dapat menutup tiket ini.', flags: MessageFlags.Ephemeral });
+      return;
+    }
+    const parts = interaction.customId.split(':');
+    const code = parts[parts.length - 1] ?? '';
+    gData.activeTickets = gData.activeTickets.filter((t) => t.code !== code && t.channelId !== interaction.channelId);
+    saveStore(store);
+    ctx.pushLog('ticket', `Tiket #${code} ditutup`, `Oleh ${interaction.user.tag}`);
+    await interaction.reply('Tiket ditutup dan channel akan dihapus dalam 3 detik...');
+    setTimeout(() => {
+      void interaction.channel?.delete().catch(() => undefined);
+    }, 3000).unref?.();
+    return;
+  }
+
+  if (
+    interaction.customId.startsWith('vienna_qris_submit:') ||
+    interaction.customId.startsWith('payment:proof:')
+  ) {
+    const parts = interaction.customId.split(':');
+    const invoiceId = parts[parts.length - 1] ?? '';
+    const inv = gData.invoices.find((i) => i.id === invoiceId);
+    if (!inv || inv.status !== 'unpaid') {
+      await interaction.reply({ content: 'Invoice ini sudah diproses atau tidak tersedia.', flags: MessageFlags.Ephemeral });
+      return;
+    }
+    if (gData.ticket.memberRoleId && !memberHasRole(member, gData.ticket.memberRoleId) && !isBotAdmin(member, gData)) {
+      await interaction.reply({ content: 'Hanya member terverifikasi yang dapat mengirim bukti pembayaran.', flags: MessageFlags.Ephemeral });
+      return;
+    }
+    if (inv.buyerId && inv.buyerId !== interaction.user.id && !isBotAdmin(member, gData)) {
+      await interaction.reply({ content: 'Invoice pada tiket Purchase ini terkunci untuk pemilik tiket.', flags: MessageFlags.Ephemeral });
+      return;
+    }
+
+    pendingProofUploads.set(`${interaction.channelId}:${interaction.user.id}`, {
+      invoiceId: inv.id,
+      guildId: guild.id,
+      channelId: interaction.channelId,
+      userId: interaction.user.id,
+    });
+    await interaction.reply({
+      content: 'Silakan kirim **gambar bukti transfer QRIS** langsung di channel ini sekarang (tanpa batas waktu).',
+      flags: MessageFlags.Ephemeral,
+    });
+    return;
+  }
+
+  if (
+    interaction.customId.startsWith('vienna_qris_deny:') ||
+    interaction.customId.startsWith('payment:deny:')
+  ) {
+    if (!isBotAdmin(member, gData)) {
+      await interaction.reply({ content: 'Hanya Admin yang dapat menolak pembayaran.', flags: MessageFlags.Ephemeral });
+      return;
+    }
+    const parts = interaction.customId.split(':');
+    const invoiceId = parts[parts.length - 1] ?? '';
+    const inv = gData.invoices.find((i) => i.id === invoiceId);
+    if (!inv || inv.status !== 'pending') {
+      await interaction.reply({ content: 'Transaksi tidak berstatus pending.', flags: MessageFlags.Ephemeral });
+      return;
+    }
+    inv.status = 'denied';
+    inv.updatedAt = Date.now();
+    saveStore(store);
+
+    await interaction.update({
+      embeds: [
+        new EmbedBuilder()
+          .setColor(0xdc2626)
+          .setTitle(`Pembayaran Ditolak • #${inv.ticketCode}`)
+          .setDescription(`Ditolak oleh <@${interaction.user.id}>. Silakan buat invoice baru jika diperlukan.`),
+      ],
+      components: [],
+    });
+    ctx.pushLog('payment', `Pembayaran #${inv.ticketCode} ditolak`, interaction.user.tag);
+    return;
+  }
+
+  if (interaction.customId.startsWith('vienna_ticket_wizard_finish:')) {
+    const wizardId = interaction.customId.split(':')[1];
+    const draft = ticketWizards.get(wizardId);
+    if (!draft || draft.userId !== interaction.user.id || Date.now() > draft.expiresAt) {
+      await interaction.reply({ content: 'Sesi wizard setup tiket kedaluwarsa. Jalankan `/set ticket` lagi.', flags: MessageFlags.Ephemeral });
+      return;
+    }
+    const ch = guild.channels.cache.get(draft.panelChannelId);
+    if (!ch || !ch.isTextBased()) {
+      await interaction.reply({ content: 'Channel panel tiket tidak ditemukan.', flags: MessageFlags.Ephemeral });
+      return;
+    }
+    gData.ticket = {
+      ...gData.ticket,
+      panelChannelId: draft.panelChannelId,
+      panelTitle: draft.panelTitle,
+      panelDescription: draft.panelDescription,
+      purchaseCategoryId: draft.purchaseCategoryId,
+      reportCategoryId: draft.reportCategoryId,
+      questionCategoryId: draft.questionCategoryId,
+      memberRoleId: draft.memberRoleId,
+      purchaseLogChannelId: draft.purchaseLogChannelId,
+    };
+
+    const payload = await buildTicketPanelPayload(client, guild, gData);
+    let updatedExisting = false;
+    if (gData.ticket.panelMessageId) {
+      try {
+        const prevMsg = await ch.messages.fetch(gData.ticket.panelMessageId);
+        if (!prevMsg.embeds.length && !prevMsg.content) {
+          await prevMsg.edit({ ...payload, attachments: [] });
+          updatedExisting = true;
+        }
+      } catch {
+        updatedExisting = false;
+      }
+    }
+    if (!updatedExisting) {
+      const sent = await ch.send(payload);
+      gData.ticket.panelMessageId = sent.id;
+    }
+    saveStore(store);
+    ticketWizards.delete(wizardId);
+    ctx.pushLog('ticket', `Panel tiket ${updatedExisting ? 'diperbarui' : 'dipasang'} di #${ch.name}`, interaction.user.tag);
+    await interaction.update({
+      content: `Setup tiket selesai! Panel aktif di <#${ch.id}>.`,
+      components: [],
+    });
+    return;
+  }
+
+  if (interaction.customId.startsWith('vienna_preview_send:')) {
+    const draftId = interaction.customId.split(':')[1];
+    const draft = previewDrafts.get(draftId);
+    if (!draft || draft.userId !== interaction.user.id || Date.now() > draft.expiresAt) {
+      await interaction.reply({ content: 'Pratinjau sudah kedaluwarsa atau bukan milik Anda.', flags: MessageFlags.Ephemeral });
+      return;
+    }
+    const ch =
+      guild.channels.cache.get(draft.channelId) ??
+      (await guild.channels.fetch(draft.channelId).catch(() => null));
+    if (!ch || !ch.isTextBased()) {
+      await interaction.reply({ content: 'Channel tujuan tidak ditemukan.', flags: MessageFlags.Ephemeral });
+      return;
+    }
+
+    const canDeferUpdate = typeof (interaction as unknown as { deferUpdate?: unknown }).deferUpdate === 'function';
+    if (canDeferUpdate) {
+      await (interaction as unknown as { deferUpdate: () => Promise<unknown> }).deferUpdate().catch(() => undefined);
+    }
+
+    const files: AttachmentBuilder[] = [];
+    let resolvedMediaUrl = draft.resolvedImageUrl;
+    if (draft.resolvedImageUrl) {
+      const att = await fetchCachedImageAttachment(
+        draft.resolvedImageUrl,
+        `${draft.kind}-${guild.id}-${draftId}`,
+        `${draft.kind}-banner`
+      );
+      if (att) {
+        files.push(att);
+        resolvedMediaUrl = `attachment://${att.name}`;
+      }
+    }
+
+    if (draft.kind === 'pricelist') {
+      const row = new ActionRowBuilder<ButtonBuilder>().addComponents(
+        new ButtonBuilder()
+          .setCustomId('vienna_pricelist_buy')
+          .setLabel('Buy')
+          .setEmoji('🛒')
+          .setStyle(ButtonStyle.Secondary)
+      );
+      const card = buildTextContainer({
+        description: draft.description,
+        imageUrl: resolvedMediaUrl,
+        imageDescription: 'Banner pricelist',
+        imageFirst: true,
+        footer: 'Powered by Vienna • Support Server',
+        actionRows: [row],
+      });
+      await ch.send({
+        components: [card],
+        files,
+        flags: MessageFlags.IsComponentsV2,
+        allowedMentions: { parse: [] },
+      });
+    } else {
+      const card = buildTextContainer({
+        title: draft.title || undefined,
+        description: draft.description || undefined,
+        accentColor: parseHexColor(draft.accentColor, 0xc9a45c),
+        imageUrl: resolvedMediaUrl,
+        imageDescription: 'Gambar pengumuman',
+        footer: draft.footer || null,
+      });
+      await ch.send({
+        components: [card],
+        files,
+        flags: MessageFlags.IsComponentsV2,
+        allowedMentions: { parse: [] },
+      });
+    }
+
+    previewDrafts.delete(draftId);
+    const donePayload = {
+      components: [buildTextContainer({ description: `Kartu berhasil dikirim ke <#${ch.id}>.` })],
+      flags: MessageFlags.IsComponentsV2 as const,
+    };
+    if (canDeferUpdate && interaction.deferred) {
+      await interaction.editReply({ components: donePayload.components });
+    } else {
+      await interaction.update(donePayload);
+    }
+    return;
+  }
+
+  if (interaction.customId.startsWith('vienna_preview_cancel:')) {
+    const draftId = interaction.customId.split(':')[1];
+    const draft = previewDrafts.get(draftId);
+    if (!draft || draft.userId !== interaction.user.id) {
+      await interaction.reply({ content: 'Hanya pembuat pratinjau yang dapat membatalkan.', flags: MessageFlags.Ephemeral });
+      return;
+    }
+    previewDrafts.delete(draftId);
+    await interaction.update({
+      components: [buildTextContainer({ description: 'Dibatalkan.' })],
+      flags: MessageFlags.IsComponentsV2,
+    });
+    return;
+  }
+
+  if (interaction.customId.startsWith('vienna_preview_edit:')) {
+    const draftId = interaction.customId.split(':')[1];
+    const draft = previewDrafts.get(draftId);
+    if (!draft || draft.userId !== interaction.user.id || Date.now() > draft.expiresAt) {
+      await interaction.reply({ content: 'Pratinjau sudah kedaluwarsa.', flags: MessageFlags.Ephemeral });
+      return;
+    }
+    if (draft.kind === 'pricelist') {
+      const modal = new ModalBuilder()
+        .setCustomId(`vienna_pricelist_modal:${draft.channelId}`)
+        .setTitle('Edit Kartu Pricelist');
+      modal.addComponents(
+        new ActionRowBuilder<TextInputBuilder>().addComponents(
+          new TextInputBuilder()
+            .setCustomId('image_url')
+            .setLabel('URL Gambar HTTPS / Pinterest (opsional)')
+            .setStyle(TextInputStyle.Short)
+            .setValue(draft.imageInput)
+            .setRequired(false)
+        ),
+        new ActionRowBuilder<TextInputBuilder>().addComponents(
+          new TextInputBuilder()
+            .setCustomId('description')
+            .setLabel('Deskripsi Pricelist')
+            .setStyle(TextInputStyle.Paragraph)
+            .setValue(draft.description)
+            .setRequired(true)
+        )
+      );
+      await interaction.showModal(modal);
+    } else {
+      const modal = new ModalBuilder()
+        .setCustomId(`vienna_announce_modal:${draft.channelId}`)
+        .setTitle('Edit Announcement');
+      modal.addComponents(
+        new ActionRowBuilder<TextInputBuilder>().addComponents(
+          new TextInputBuilder().setCustomId('title').setLabel('Judul (opsional)').setStyle(TextInputStyle.Short).setValue(draft.title).setRequired(false)
+        ),
+        new ActionRowBuilder<TextInputBuilder>().addComponents(
+          new TextInputBuilder().setCustomId('description').setLabel('Deskripsi').setStyle(TextInputStyle.Paragraph).setValue(draft.description).setRequired(false)
+        ),
+        new ActionRowBuilder<TextInputBuilder>().addComponents(
+          new TextInputBuilder().setCustomId('image_url').setLabel('URL Gambar HTTPS / Pinterest').setStyle(TextInputStyle.Short).setValue(draft.imageInput).setRequired(false)
+        ),
+        new ActionRowBuilder<TextInputBuilder>().addComponents(
+          new TextInputBuilder().setCustomId('accent_color').setLabel('Warna HEX').setStyle(TextInputStyle.Short).setValue(draft.accentColor).setRequired(false)
+        ),
+        new ActionRowBuilder<TextInputBuilder>().addComponents(
+          new TextInputBuilder().setCustomId('footer').setLabel('Footer kustom').setStyle(TextInputStyle.Short).setValue(draft.footer).setRequired(false)
+        )
+      );
+      await interaction.showModal(modal);
+    }
+    return;
+  }
+
+  ctx.pushLog('error', 'Tombol tidak dikenali ditekan', `${interaction.customId} oleh ${interaction.user.tag}`);
+  await interaction
+    .reply({
+      content: 'Tombol ini sudah tidak aktif atau belum dikenali. Jalankan `/panel ticket` untuk memperbarui panel.',
+      flags: MessageFlags.Ephemeral,
+    })
+    .catch(() => undefined);
+}
+
+export async function handleModalSubmit(
+  client: Client,
+  interaction: ModalSubmitInteraction,
+  ctx: RuntimeContext
+): Promise<void> {
+  if (!interaction.guild) return;
+  const store = ctx.getStore();
+  const guild = interaction.guild;
+  const gData = ensureGuildData(store, guild.id);
+  const member = interaction.member as GuildMember | null;
+
+  if (interaction.customId === 'vienna_verify_modal') {
+    const rawNickname = interaction.fields.getTextInputValue('nickname').trim();
+    if (!rawNickname) {
+      await interaction.reply({ content: 'Nama panggilan tidak boleh kosong.', flags: MessageFlags.Ephemeral });
+      return;
+    }
+    if (rawNickname.length > 32) {
+      await interaction.reply({ content: 'Nama server maksimal 32 karakter.', flags: MessageFlags.Ephemeral });
+      return;
+    }
+    const nickname = rawNickname;
+    if (!member || !gData.verify.verifyRoleId) {
+      await interaction.reply({ content: 'Konfigurasi verifikasi belum lengkap.', flags: MessageFlags.Ephemeral });
+      return;
+    }
+
+    const prevNickname = member.nickname ?? null;
+    try {
+      await member.setNickname(nickname, 'Verifikasi member Vienna Bot');
+    } catch {
+      await interaction.reply({
+        content: 'Gagal mengubah nickname. Pastikan role bot lebih tinggi dan memiliki izin Manage Nicknames.',
+        flags: MessageFlags.Ephemeral,
+      });
+      return;
+    }
+
+    try {
+      await member.roles.add(gData.verify.verifyRoleId, 'Verifikasi member Vienna Bot');
+    } catch {
+      await member.setNickname(prevNickname, 'Rollback nickname verifikasi').catch(() => undefined);
+      await interaction.reply({
+        content: 'Role verifikasi gagal diberikan (nickname dikembalikan). Pastikan role bot berada di atas role verifikasi.',
+        flags: MessageFlags.Ephemeral,
+      });
+      return;
+    }
+
+    const now = Date.now();
+    gData.verifyRecords[member.id] = {
+      userId: member.id,
+      chosenName: nickname,
+      verifiedAt: now,
+      lastNameChangeAt: now,
+      leftAt: null,
+    };
+    saveStore(store);
+
+    const bannerUrl = (process.env.VERIFY_BANNER_URL ?? '').trim() || gData.verifyBannerUrl;
+    const files: AttachmentBuilder[] = [];
+    let bannerAttachmentUrl: string | null = null;
+    if (bannerUrl) {
+      const att = await fetchCachedImageAttachment(bannerUrl, `verify-${guild.id}`, 'verify-banner');
+      if (att) {
+        files.push(att);
+        bannerAttachmentUrl = `attachment://${att.name}`;
+      }
+    }
+
+    const card = buildVerifyContainer({
+      bannerUrl: bannerAttachmentUrl,
+      avatarUrl: interaction.user.displayAvatarURL({ extension: 'png', size: 256 }),
+      roleId: gData.verify.verifyRoleId,
+      memberId: member.id,
+      memberUsername: member.user.username,
+      serverNickname: nickname,
+      isSuccess: true,
+    });
+    await interaction.reply({
+      components: [card],
+      flags: MessageFlags.IsComponentsV2,
+      files,
+      allowedMentions: { users: [member.id], roles: [gData.verify.verifyRoleId], parse: [] },
+    });
+    ctx.pushLog('verify', `${interaction.user.tag} terverifikasi`, `Nickname: ${nickname}`);
+    return;
+  }
+
+  if (interaction.customId.startsWith('vienna_inviter_modal:')) {
+    const channelId = interaction.customId.split(':')[1];
+    const template = interaction.fields.getTextInputValue('template');
+    const res = resolveCustomEmojiShortcodes(template, client, guild);
+    if (res.unresolved.length > 0) {
+      await interaction.reply({
+        content: `Shortcode emoji tidak dikenali: ${res.unresolved.join(', ')}.`,
+        flags: MessageFlags.Ephemeral,
+      });
+      return;
+    }
+    gData.inviterChannelId = channelId;
+    gData.inviterTemplate = res.text;
+    saveStore(store);
+    await interaction.reply({
+      content: `Template inviter disimpan untuk channel <#${channelId}>.`,
+      flags: MessageFlags.Ephemeral,
+    });
+    return;
+  }
+
+  if (interaction.customId.startsWith('vienna_ticket_modal:')) {
+    const wizardId = interaction.customId.split(':')[1];
+    const draft = ticketWizards.get(wizardId);
+    if (!draft || draft.userId !== interaction.user.id) {
+      await interaction.reply({ content: 'Sesi wizard tidak ditemukan.', flags: MessageFlags.Ephemeral });
+      return;
+    }
+    const titleRes = resolveCustomEmojiShortcodes(interaction.fields.getTextInputValue('panel_title'), client, guild);
+    const descRes = resolveCustomEmojiShortcodes(interaction.fields.getTextInputValue('panel_desc'), client, guild);
+    if (titleRes.unresolved.length > 0 || descRes.unresolved.length > 0) {
+      await interaction.reply({
+        content: `Shortcode emoji tidak ditemukan: ${[...titleRes.unresolved, ...descRes.unresolved].join(', ')}`,
+        flags: MessageFlags.Ephemeral,
+      });
+      return;
+    }
+    draft.panelTitle = titleRes.text;
+    draft.panelDescription = descRes.text;
+    draft.expiresAt = Date.now() + 10 * 60_000;
+
+    const rows = [
+      new ActionRowBuilder<ChannelSelectMenuBuilder>().addComponents(
+        new ChannelSelectMenuBuilder()
+          .setCustomId(`vienna_tw_cat_purchase:${wizardId}`)
+          .setPlaceholder('Pilih Kategori Tiket BUY')
+          .setChannelTypes(ChannelType.GuildCategory)
+      ),
+      new ActionRowBuilder<ChannelSelectMenuBuilder>().addComponents(
+        new ChannelSelectMenuBuilder()
+          .setCustomId(`vienna_tw_cat_report:${wizardId}`)
+          .setPlaceholder('Pilih Kategori Tiket REPORT')
+          .setChannelTypes(ChannelType.GuildCategory)
+      ),
+      new ActionRowBuilder<ChannelSelectMenuBuilder>().addComponents(
+        new ChannelSelectMenuBuilder()
+          .setCustomId(`vienna_tw_cat_question:${wizardId}`)
+          .setPlaceholder('Pilih Kategori Tiket ASK')
+          .setChannelTypes(ChannelType.GuildCategory)
+      ),
+      new ActionRowBuilder<RoleSelectMenuBuilder>().addComponents(
+        new RoleSelectMenuBuilder()
+          .setCustomId(`vienna_tw_member_role:${wizardId}`)
+          .setPlaceholder('Pilih Role Member (limit 1 tiket aktif)')
+      ),
+      new ActionRowBuilder<ChannelSelectMenuBuilder>().addComponents(
+        new ChannelSelectMenuBuilder()
+          .setCustomId(`vienna_tw_log_ch:${wizardId}`)
+          .setPlaceholder('Pilih Channel Purchase Log')
+          .setChannelTypes(ChannelType.GuildText, ChannelType.GuildAnnouncement)
+      ),
+    ];
+
+    const finishRow = new ActionRowBuilder<ButtonBuilder>().addComponents(
+      new ButtonBuilder()
+        .setCustomId(`vienna_ticket_wizard_finish:${wizardId}`)
+        .setLabel('Terbitkan Panel Tiket')
+        .setStyle(ButtonStyle.Success)
+    );
+
+    await interaction.reply({
+      content: 'Langkah 2/2: Pilih kategori tiket, Member role, dan channel Purchase Log di bawah (opsional jika sudah terisi), lalu klik **Terbitkan Panel Tiket**.',
+      components: [...rows.slice(0, 4), finishRow],
+      flags: MessageFlags.Ephemeral,
+    });
+    return;
+  }
+
+  if (interaction.customId === 'vienna_edit_pesan_payment_modal') {
+    const title = interaction.fields.getTextInputValue('title').trim();
+    const body = interaction.fields.getTextInputValue('body').trim();
+    const footer = interaction.fields.getTextInputValue('footer').trim();
+    store.settings.paymentLogTitleTemplate = title;
+    store.settings.paymentLogBodyTemplate = body;
+    store.settings.paymentLogFooterTemplate = footer;
+    saveStore(store);
+    await interaction.reply({
+      content: 'Template **Payment Log** berhasil diperbarui untuk transaksi baru.',
+      flags: MessageFlags.Ephemeral,
+    });
+    return;
+  }
+
+  if (interaction.customId.startsWith('vienna_qris_modal:')) {
+    const rawProduct = interaction.fields.getTextInputValue('product').trim();
+    const rawPrice = interaction.fields.getTextInputValue('price').replace(/[^\d]/g, '');
+    const amount = Number.parseInt(rawPrice, 10);
+    if (!rawProduct || Number.isNaN(amount) || amount <= 0) {
+      await interaction.reply({ content: 'Nama produk dan nominal harga angka (>0) wajib diisi.', flags: MessageFlags.Ephemeral });
+      return;
+    }
+
+    const resProduct = resolveCustomEmojiShortcodes(rawProduct, client, guild);
+    if (resProduct.unresolved.length > 0) {
+      await interaction.reply({
+        content: `Shortcode emoji tidak ditemukan: ${resProduct.unresolved.join(', ')}`,
+        flags: MessageFlags.Ephemeral,
+      });
+      return;
+    }
+
+    const activeTicket = gData.activeTickets.find((t) => t.channelId === interaction.channelId);
+    const ticketCode = activeTicket?.code ?? generateTicketCode(gData.usedTicketCodes);
+    if (!activeTicket) gData.usedTicketCodes.push(ticketCode);
+
+    const invoiceId = crypto.randomUUID().slice(0, 8);
+    const qrisUrl = (process.env.QRIS_IMAGE_URL ?? '').trim() || gData.qrisImageUrl;
+    const files: AttachmentBuilder[] = [];
+    let qrisAttachmentUrl: string | null = null;
+    if (qrisUrl) {
+      const att = await fetchCachedImageAttachment(qrisUrl, `qris-${guild.id}`, 'qris-code');
+      if (att) {
+        files.push(att);
+        qrisAttachmentUrl = `attachment://${att.name}`;
+      }
+    }
+
+    const row = new ActionRowBuilder<ButtonBuilder>().addComponents(
+      new ButtonBuilder()
+        .setCustomId(`vienna_qris_submit:${invoiceId}`)
+        .setLabel('Submit Payment Proof')
+        .setEmoji('📤')
+        .setStyle(ButtonStyle.Primary)
+    );
+
+    const card = new ContainerBuilder()
+      .setAccentColor(0x6f42c1)
+      .addTextDisplayComponents(new TextDisplayBuilder().setContent('## ୨୧ QRIS PAYMENT'))
+      .addSeparatorComponents(
+        new SeparatorBuilder().setDivider(true).setSpacing(SeparatorSpacingSize.Small)
+      )
+      .addTextDisplayComponents(
+        new TextDisplayBuilder().setContent(
+          [
+            `**Barang:** ${resProduct.text}`,
+            `**Ticket:**\n\`\`\`ansi\n\u001b[33m${ticketCode}\u001b[0m\n\`\`\``,
+            `**Harga:** ${formatRupiah(amount)}`,
+            '**Status:** Pending',
+            `**Referensi:** \`${invoiceId}\``,
+          ].join('\n')
+        )
+      );
+    if (qrisAttachmentUrl) {
+      card.addMediaGalleryComponents(
+        new MediaGalleryBuilder().addItems({
+          media: { url: qrisAttachmentUrl },
+          description: 'QRIS pembayaran BloomStore',
+        })
+      );
+    }
+    card.addActionRowComponents(row);
+    card.addTextDisplayComponents(new TextDisplayBuilder().setContent('-# BloomStore • Secure Payment'));
+
+    const sent = await interaction.reply({
+      components: [card],
+      files,
+      flags: MessageFlags.IsComponentsV2,
+      allowedMentions: { parse: [] },
+      fetchReply: true,
+    });
+    const existingPlaceholder = gData.invoices.find(
+      (i) =>
+        i.channelId === interaction.channelId &&
+        i.status === 'unpaid' &&
+        (i.amount === 0 || i.product.startsWith('Order Tiket #'))
+    );
+    if (existingPlaceholder) {
+      existingPlaceholder.id = invoiceId;
+      existingPlaceholder.invoiceMessageId = sent.id;
+      existingPlaceholder.product = resProduct.text;
+      existingPlaceholder.amount = amount;
+      existingPlaceholder.updatedAt = Date.now();
+    } else {
+      const inv: QrisInvoice = {
+        id: invoiceId,
+        ticketCode,
+        channelId: interaction.channelId!,
+        invoiceMessageId: sent.id,
+        reviewMessageId: null,
+        buyerId: activeTicket?.type === 'purchase' ? activeTicket.userId : null,
+        submittedById: null,
+        product: resProduct.text,
+        amount,
+        proofUrl: null,
+        status: 'unpaid',
+        createdAt: Date.now(),
+        updatedAt: Date.now(),
+      };
+      gData.invoices.unshift(inv);
+    }
+    saveStore(store);
+    ctx.pushLog('payment', `Invoice QRIS #${ticketCode} dibuat`, `${resProduct.text} · ${formatRupiah(amount)}`);
+    return;
+  }
+
+  if (interaction.customId.startsWith('vienna_announce_modal:')) {
+    const channelId = interaction.customId.split(':')[1];
+    const title = interaction.fields.getTextInputValue('title').trim();
+    const description = interaction.fields.getTextInputValue('description').trim();
+    const imageInput = interaction.fields.getTextInputValue('image_url').trim();
+    const rawColor = interaction.fields.getTextInputValue('accent_color').trim();
+    const footer = interaction.fields.getTextInputValue('footer').trim();
+
+    if (rawColor && !/^#[0-9a-fA-F]{6}$/.test(rawColor)) {
+      await interaction.reply({
+        components: [buildTextContainer({ description: 'Kode warna tidak valid. Gunakan format HEX seperti `#C9A45C`.' })],
+        flags: MessageFlags.IsComponentsV2 | MessageFlags.Ephemeral,
+      });
+      return;
+    }
+    const accentColor = rawColor || '#C9A45C';
+
+    if (!title && !description && !imageInput) {
+      await interaction.reply({
+        components: [buildTextContainer({ description: 'Minimal satu dari judul, deskripsi, atau gambar harus diisi.' })],
+        flags: MessageFlags.IsComponentsV2 | MessageFlags.Ephemeral,
+      });
+      return;
+    }
+
+    const imgRes = await resolveImageOrPinterestUrl(imageInput);
+    if (!imgRes.ok) {
+      await interaction.reply({
+        components: [buildTextContainer({ description: imgRes.error ?? 'URL gambar tidak valid.' })],
+        flags: MessageFlags.IsComponentsV2 | MessageFlags.Ephemeral,
+      });
+      return;
+    }
+
+    const draftId = crypto.randomUUID().slice(0, 8);
+    previewDrafts.set(draftId, {
+      kind: 'announcement',
+      userId: interaction.user.id,
+      guildId: guild.id,
+      channelId,
+      title: resolveCustomEmojiShortcodes(title, client, guild).text,
+      description: resolveCustomEmojiShortcodes(description, client, guild).text,
+      imageInput,
+      resolvedImageUrl: imgRes.imageUrl,
+      sourceUrl: imgRes.sourceUrl,
+      accentColor,
+      footer,
+      expiresAt: Date.now() + 10 * 60_000,
+    });
+
+    const draft = previewDrafts.get(draftId)!;
+    const btnRow = new ActionRowBuilder<ButtonBuilder>().addComponents(
+      new ButtonBuilder().setCustomId(`vienna_preview_send:${draftId}`).setLabel('Kirim').setStyle(ButtonStyle.Success),
+      new ButtonBuilder().setCustomId(`vienna_preview_edit:${draftId}`).setLabel('Edit').setStyle(ButtonStyle.Secondary),
+      new ButtonBuilder().setCustomId(`vienna_preview_cancel:${draftId}`).setLabel('Batal').setStyle(ButtonStyle.Danger)
+    );
+
+    const previewCard = buildTextContainer({
+      title: draft.title || undefined,
+      description: draft.description || undefined,
+      accentColor: parseHexColor(draft.accentColor, 0xc9a45c),
+      imageUrl: draft.resolvedImageUrl,
+      imageDescription: 'Gambar pengumuman',
+      footer: draft.footer || null,
+      actionRows: [btnRow],
+    });
+
+    await interaction.reply({
+      components: [previewCard],
+      flags: MessageFlags.IsComponentsV2 | MessageFlags.Ephemeral,
+    });
+    return;
+  }
+
+  if (interaction.customId.startsWith('vienna_pricelist_modal:')) {
+    const channelId = interaction.customId.split(':')[1];
+    const imageInput = interaction.fields.getTextInputValue('image_url').trim();
+    const description = interaction.fields.getTextInputValue('description').trim();
+
+    const imgRes = await resolveImageOrPinterestUrl(imageInput);
+    if (!imgRes.ok) {
+      await interaction.reply({ content: imgRes.error ?? 'URL gambar tidak valid.', flags: MessageFlags.Ephemeral });
+      return;
+    }
+
+    const descRes = resolveCustomEmojiShortcodes(description, client, guild);
+    if (descRes.unresolved.length > 0) {
+      await interaction.reply({
+        content: `Shortcode emoji tidak ditemukan: ${descRes.unresolved.join(', ')}`,
+        flags: MessageFlags.Ephemeral,
+      });
+      return;
+    }
+
+    const draftId = crypto.randomUUID().slice(0, 8);
+    previewDrafts.set(draftId, {
+      kind: 'pricelist',
+      userId: interaction.user.id,
+      guildId: guild.id,
+      channelId,
+      title: '',
+      description: descRes.text,
+      imageInput,
+      resolvedImageUrl: imgRes.imageUrl,
+      sourceUrl: imgRes.sourceUrl,
+      accentColor: '#4F46E5',
+      footer: 'Powered by Vienna • Support Server',
+      expiresAt: Date.now() + 10 * 60_000,
+    });
+
+    const btnRow = new ActionRowBuilder<ButtonBuilder>().addComponents(
+      new ButtonBuilder().setCustomId(`vienna_preview_send:${draftId}`).setLabel('Kirim').setStyle(ButtonStyle.Success),
+      new ButtonBuilder().setCustomId(`vienna_preview_edit:${draftId}`).setLabel('Edit').setStyle(ButtonStyle.Secondary),
+      new ButtonBuilder().setCustomId(`vienna_preview_cancel:${draftId}`).setLabel('Batal').setStyle(ButtonStyle.Danger)
+    );
+
+    const previewCard = buildTextContainer({
+      description: descRes.text,
+      imageUrl: imgRes.imageUrl,
+      imageDescription: 'Banner pricelist',
+      imageFirst: true,
+      footer: 'Powered by Vienna • Support Server',
+      actionRows: [btnRow],
+    });
+
+    await interaction.reply({
+      components: [previewCard],
+      flags: MessageFlags.IsComponentsV2 | MessageFlags.Ephemeral,
+    });
+  }
+}
+
+async function handleChannelSelect(
+  _client: Client,
+  interaction: ChannelSelectMenuInteraction,
+  _ctx: RuntimeContext
+): Promise<void> {
+  const [prefix, wizardId] = interaction.customId.split(':');
+  const draft = ticketWizards.get(wizardId);
+  if (!draft || draft.userId !== interaction.user.id) {
+    await interaction.reply({ content: 'Sesi setup tidak ditemukan.', flags: MessageFlags.Ephemeral });
+    return;
+  }
+  const selectedId = interaction.values[0] ?? '';
+  if (prefix === 'vienna_tw_cat_purchase') draft.purchaseCategoryId = selectedId;
+  if (prefix === 'vienna_tw_cat_report') draft.reportCategoryId = selectedId;
+  if (prefix === 'vienna_tw_cat_question') draft.questionCategoryId = selectedId;
+  if (prefix === 'vienna_tw_log_ch') draft.purchaseLogChannelId = selectedId;
+  draft.expiresAt = Date.now() + 10 * 60_000;
+  await interaction.deferUpdate();
+}
+
+async function handleRoleSelect(
+  interaction: RoleSelectMenuInteraction,
+  _ctx: RuntimeContext
+): Promise<void> {
+  const [prefix, wizardId] = interaction.customId.split(':');
+  const draft = ticketWizards.get(wizardId);
+  if (!draft || draft.userId !== interaction.user.id) {
+    await interaction.reply({ content: 'Sesi setup tidak ditemukan.', flags: MessageFlags.Ephemeral });
+    return;
+  }
+  if (prefix === 'vienna_tw_member_role') {
+    draft.memberRoleId = interaction.values[0] ?? '';
+  }
+  draft.expiresAt = Date.now() + 10 * 60_000;
+  await interaction.deferUpdate();
+}
+
+export async function handleStringSelect(
+  interaction: StringSelectMenuInteraction,
+  ctx: RuntimeContext
+): Promise<void> {
+  if (interaction.customId === 'vienna_edit_pesan_select' && interaction.values[0] === 'payment_log') {
+    const store = ctx.getStore();
+    const modal = new ModalBuilder()
+      .setCustomId('vienna_edit_pesan_payment_modal')
+      .setTitle('Edit Template Payment Log');
+    modal.addComponents(
+      new ActionRowBuilder<TextInputBuilder>().addComponents(
+        new TextInputBuilder()
+          .setCustomId('title')
+          .setLabel('Judul ({store}, {ticket})')
+          .setStyle(TextInputStyle.Short)
+          .setValue(store.settings.paymentLogTitleTemplate)
+          .setRequired(true)
+      ),
+      new ActionRowBuilder<TextInputBuilder>().addComponents(
+        new TextInputBuilder()
+          .setCustomId('body')
+          .setLabel('Isi ({user}, {product}, {amount}, {date})')
+          .setStyle(TextInputStyle.Paragraph)
+          .setValue(store.settings.paymentLogBodyTemplate)
+          .setRequired(true)
+      ),
+      new ActionRowBuilder<TextInputBuilder>().addComponents(
+        new TextInputBuilder()
+          .setCustomId('footer')
+          .setLabel('Footer')
+          .setStyle(TextInputStyle.Short)
+          .setValue(store.settings.paymentLogFooterTemplate)
+          .setRequired(true)
+      )
+    );
+    await interaction.showModal(modal);
+    return;
+  }
+
+  if (interaction.customId.startsWith('vienna_ticket_product_select:') && interaction.guild) {
+    const store = ctx.getStore();
+    const gData = ensureGuildData(store, interaction.guild.id);
+    const productId = interaction.values[0] ?? '';
+    const prod = gData.products.find((p) => p.id === productId);
+    if (!prod) {
+      await interaction.reply({ content: 'Produk tidak ditemukan di katalog.', flags: MessageFlags.Ephemeral });
+      return;
+    }
+
+    const ticketCode = interaction.customId.slice('vienna_ticket_product_select:'.length).trim();
+    let inv = gData.invoices.find(
+      (i) => i.channelId === interaction.channelId && i.status === 'unpaid'
+    );
+    if (!inv) {
+      inv = {
+        id: crypto.randomUUID().slice(0, 8),
+        ticketCode,
+        channelId: interaction.channelId ?? '',
+        invoiceMessageId: '',
+        reviewMessageId: null,
+        buyerId: interaction.user.id,
+        submittedById: null,
+        product: `${prod.name} [${prod.code}]`,
+        amount: prod.price,
+        proofUrl: null,
+        status: 'unpaid',
+        createdAt: Date.now(),
+        updatedAt: Date.now(),
+      };
+      gData.invoices.unshift(inv);
+    } else {
+      inv.product = `${prod.name} [${prod.code}]`;
+      inv.amount = prod.price;
+      inv.updatedAt = Date.now();
+    }
+    saveStore(store);
+
+    const qrisRow = new ActionRowBuilder<ButtonBuilder>().addComponents(
+      new ButtonBuilder()
+        .setCustomId(`vienna_ticket_qris:${inv.id}`)
+        .setLabel('Kirim QRIS')
+        .setEmoji('💳')
+        .setStyle(ButtonStyle.Primary)
+    );
+    const filledFormat = [
+      '**FORMAT PEMBELIAN TERPILIH**',
+      `• Pembeli      : <@${interaction.user.id}>`,
+      `• Kode Produk  : \`${prod.code}\``,
+      `• Nama Produk  : **${prod.name}**`,
+      `• Nominal      : **${formatRupiah(prod.price)}**`,
+      `• Kode Tiket   : \`#${inv.ticketCode}\``,
+      '',
+      'Data sudah masuk ke **Riwayat Invoice QRIS Manual**. Ketik **qris** / **kris** atau tekan tombol **Kirim QRIS** untuk membayar.',
+    ].join('\n');
+
+    await interaction.reply({
+      content: filledFormat,
+      components: [qrisRow],
+      allowedMentions: { users: [interaction.user.id], parse: [] },
+    });
+    ctx.pushLog('ticket', `Produk ${prod.code} dipilih di tiket #${inv.ticketCode}`, formatRupiah(prod.price));
+  }
+}
