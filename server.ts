@@ -33,6 +33,7 @@ import {
   isVoiceChannelValid,
   joinGuildVoiceChannel,
   leaveGuildVoice,
+  playVoiceTestTone,
   resolveMusicTracks,
 } from './bot/music.ts';
 import {
@@ -1833,9 +1834,16 @@ app.post('/api/bot/music/play', async (req: Request, res: Response) => {
 
   try {
     const tracks = await resolveMusicTracks(query, 'Dashboard Admin');
-    const { added, startedNow } = await enqueueAndPlayTracks(guild, voiceChannel, tracks, {
+    const { added, startedNow, playError } = await enqueueAndPlayTracks(guild, voiceChannel, tracks, {
       onLog: (s, d) => pushLog('music', s, d),
     });
+    if (playError) {
+      res.status(502).json({
+        error: playError,
+        snapshot: getMusicSnapshot(guildId),
+      });
+      return;
+    }
     res.json({
       ok: true,
       added,
@@ -1851,6 +1859,40 @@ app.post('/api/bot/music/play', async (req: Request, res: Response) => {
   } catch (err) {
     const msg = err instanceof Error ? err.message : 'Gagal memuat lagu tersebut.';
     res.status(400).json({ error: msg });
+  }
+});
+
+app.post('/api/bot/music/test-tone', async (req: Request, res: Response) => {
+  if (!client?.isReady()) {
+    res.status(503).json({ error: 'Bot Discord belum online.' });
+    return;
+  }
+  const guildId = getPrimaryGuildId();
+  const guild = client.guilds.cache.get(guildId);
+  if (!guild) {
+    res.status(404).json({ error: 'Server Discord utama tidak ditemukan.' });
+    return;
+  }
+  const currentSnap = getMusicSnapshot(guildId);
+  const rawChannelId = (req.body as { channelId?: unknown })?.channelId;
+  const targetChannelId =
+    rawChannelId !== undefined ? isSnowflakeOrEmpty(rawChannelId) : currentSnap.voiceChannelId;
+  const effectiveId = targetChannelId || currentSnap.voiceChannelId;
+  if (!effectiveId) {
+    res.status(400).json({ error: 'Pilih voice channel terlebih dahulu.' });
+    return;
+  }
+  const channel = guild.channels.cache.get(effectiveId);
+  if (!channel || !isVoiceChannelValid(channel)) {
+    res.status(400).json({ error: 'Channel yang dipilih bukan voice/stage channel yang valid.' });
+    return;
+  }
+  try {
+    const snapshot = await playVoiceTestTone(guild, channel, (s, d) => pushLog('music', s, d));
+    res.json({ ok: true, message: `Nada tes audio diputar di #${channel.name}.`, snapshot });
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : 'Gagal memutar nada tes.';
+    res.status(500).json({ error: msg });
   }
 });
 

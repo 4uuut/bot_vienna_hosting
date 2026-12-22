@@ -48,6 +48,7 @@ import {
   isVoiceChannelValid,
   joinGuildVoiceChannel,
   leaveGuildVoice,
+  playVoiceTestTone,
   resolveMusicTracks,
 } from './music.ts';
 import {
@@ -1656,13 +1657,22 @@ export async function handleMessageCreate(
         return;
       }
       try {
+        if (musicArg.toLowerCase() === 'test') {
+          await playVoiceTestTone(message.guild, userVoiceChannel, (s, d) => ctx.pushLog('music', s, d));
+          await message.reply(`🔔 Nada tes audio diputar di <#${userVoiceChannel.id}> (2.5 detik).`).catch(() => undefined);
+          return;
+        }
         const tracks = await resolveMusicTracks(musicArg, `<@${message.author.id}>`);
-        const { session, added, startedNow } = await enqueueAndPlayTracks(
+        const { session, added, startedNow, playError } = await enqueueAndPlayTracks(
           message.guild,
           userVoiceChannel,
           tracks,
           { textChannel: message.channel, onLog: (s, d) => ctx.pushLog('music', s, d) }
         );
+        if (playError) {
+          await message.reply(`❌ Gagal memutar lagu: ${playError}`).catch(() => undefined);
+          return;
+        }
         const snap = getMusicSnapshot(message.guild.id);
         if (startedNow || added === 1) {
           await message
@@ -2925,11 +2935,24 @@ export async function handleSlashCommand(
       }
       await interaction.deferReply();
       try {
+        if (query.toLowerCase() === 'test') {
+          const snap = await playVoiceTestTone(guild, targetVc, (s, d) => ctx.pushLog('music', s, d));
+          await interaction.editReply({
+            content: `🔔 Nada tes audio diputar di <#${targetVc.id}> (2.5 detik).`,
+            embeds: [buildNowPlayingEmbed(snap)],
+            components: buildMusicControlRows(snap),
+          });
+          return;
+        }
         const tracks = await resolveMusicTracks(query, `<@${interaction.user.id}>`);
-        const { session, added, startedNow } = await enqueueAndPlayTracks(guild, targetVc, tracks, {
+        const { session, added, startedNow, playError } = await enqueueAndPlayTracks(guild, targetVc, tracks, {
           textChannel: interaction.channel,
           onLog: (s, d) => ctx.pushLog('music', s, d),
         });
+        if (playError) {
+          await interaction.editReply(`❌ Gagal memutar lagu: ${playError}`);
+          return;
+        }
         const snap = getMusicSnapshot(guild.id);
         await interaction.editReply({
           content:

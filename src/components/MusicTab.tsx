@@ -105,6 +105,34 @@ export function MusicTab({ status, prefix }: MusicTabProps) {
     }
   }
 
+  async function handleTestTone() {
+    const targetId = selectedVoiceId || music?.voiceChannelId;
+    if (!targetId) {
+      setFeedback({ type: 'err', text: 'Pilih voice channel terlebih dahulu.' });
+      return;
+    }
+    setBusy(true);
+    setFeedback(null);
+    try {
+      const res = await fetch('/api/bot/music/test-tone', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ channelId: targetId }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        setFeedback({ type: 'err', text: data.error ?? 'Gagal memutar nada tes.' });
+        return;
+      }
+      setMusic(data.snapshot);
+      setFeedback({ type: 'ok', text: data.message });
+    } catch {
+      setFeedback({ type: 'err', text: 'Gagal menghubungi server.' });
+    } finally {
+      setBusy(false);
+    }
+  }
+
   async function handlePlay(e: FormEvent) {
     e.preventDefault();
     if (!query.trim()) return;
@@ -226,6 +254,16 @@ export function MusicTab({ status, prefix }: MusicTabProps) {
           >
             <Headphones className="h-4 w-4" />
             Join Voice
+          </button>
+
+          <button
+            type="button"
+            disabled={busy || !status.connected || voiceChannels.length === 0}
+            onClick={() => void handleTestTone()}
+            className="inline-flex items-center justify-center gap-2 rounded-lg border border-indigo-500/40 bg-indigo-500/10 px-4 py-2.5 text-sm font-semibold text-indigo-300 hover:bg-indigo-500/20 disabled:opacity-50"
+          >
+            <Volume2 className="h-4 w-4" />
+            Tes Suara
           </button>
 
           <button

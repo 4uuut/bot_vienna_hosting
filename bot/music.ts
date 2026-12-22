@@ -24,6 +24,7 @@ import {
   ButtonStyle,
   ChannelType,
   EmbedBuilder,
+  PermissionFlagsBits,
 } from 'discord.js';
 import type { Guild, TextBasedChannel, VoiceBasedChannel } from 'discord.js';
 import sodium from 'libsodium-wrappers';
@@ -39,7 +40,7 @@ import type {
 export type MusicLogFn = (summary: string, detail: string) => void;
 
 export interface InternalTrack extends MusicTrackSummary {
-  /** If set, stream audio from this resolved YouTube URL; otherwise use `url` directly when `source === 'direct'`. */
+  /** Search query used when falling back to SoundCloud / Audius / YouTube. */
   audioLookupQuery?: string;
 }
 
@@ -69,16 +70,19 @@ interface GuildMusicSession {
 const MAX_QUEUE_LENGTH = 100;
 const MAX_PLAYLIST_IMPORT = 25;
 const IDLE_DISCONNECT_MS = 5 * 60 * 1000;
+const SOUNDCLOUD_CLIENT_TTL_MS = 6 * 60 * 60 * 1000;
+const FFMPEG_PROTOCOL_WHITELIST = 'https,tls,tcp,crypto,http,httpproxy';
 
 const sessions = new Map<string, GuildMusicSession>();
 let sharedYtdl: Ytdl | null = null;
 let sodiumReadyStarted = false;
+let cachedScClientId: { id: string; fetchedAt: number } | null = null;
 
 function ensureSodiumReady(): void {
   if (sodiumReadyStarted) return;
   sodiumReadyStarted = true;
   void sodium.ready.catch(() => {
-    // @discordjs/voice can also use Node built-in crypto AES-256-GCM
+    // @discordjs/voice falls back to Node built-in crypto AES-256-GCM
   });
 }
 
@@ -292,6 +296,231 @@ export function parseSpotifyEmbedHtml(
   }
 }
 
+function decodeHtmlEntities(input: string): string {
+  return input
+    .replace(/&amp;/g, '&')
+    .replace(/&quot;/g, '"')
+    .replace(/&#39;|&apos;/g, "'")
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .trim();
+}
+
+function cleanSearchQuery(raw: string): string {
+  return raw
+    .replace(/\([^)]*(?:official|lyric|lirik|video|music|audio|4k|hd|mv|remaster|visualizer)[^)]*\)/gi, ' ')
+    .replace(/\[[^\]]*(?:official|lyric|lirik|video|music|audio|4k|hd|mv|remaster|visualizer)[^\]]*\]/gi, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+interface SoundCloudTranscoding {
+  url?: string;
+  format?: {
+    protocol?: string;
+    mime_type?: string;
+  };
+}
+
+interface SoundCloudTrackObject {
+  title?: string;
+  permalink_url?: string;
+  duration?: number;
+  full_duration?: number;
+  artwork_url?: string | null;
+  policy?: string;
+  user?: { username?: string };
+  media?: { transcodings?: SoundCloudTranscoding[] };
+}
+
+async function getSoundCloudClientId(forceRefresh = false): Promise<string | null> {
+  if (
+    !forceRefresh &&
+    cachedScClientId &&
+    Date.now() - cachedScClientId.fetchedAt < SOUNDCLOUD_CLIENT_TTL_MS
+  ) {
+    return cachedScClientId.id;
+  }
+
+  try {
+    const htmlRes = await fetch('https://soundcloud.com', {
+      headers: { 'User-Agent': 'Mozilla/5.0' },
+      signal: AbortSignal.timeout(7000),
+    });
+    if (!htmlRes.ok) return null;
+    const html = await htmlRes.text();
+    const jsUrls = Array.from(
+      html.matchAll(/https:\/\/a-v2\.sndcdn\.com\/assets\/[0-9]+-[a-zA-Z0-9]+\.js/g)
+    ).map((m) => m[0]);
+
+    for (const jsUrl of jsUrls.reverse().slice(0, 6)) {
+      try {
+        const jsRes = await fetch(jsUrl, { signal: AbortSignal.timeout(5000) });
+        if (!jsRes.ok) continue;
+        const js = await jsRes.text();
+        const match = js.match(/client_id[:=]["']([a-zA-Z0-9]{32})["']/);
+        if (match?.[1]) {
+          cachedScClientId = { id: match[1], fetchedAt: Date.now() };
+          return match[1];
+        }
+      } catch {
+        // Try next bundle
+      }
+    }
+  } catch {
+    return null;
+  }
+  return null;
+}
+
+async function pickSoundCloudStreamUrl(
+  track: SoundCloudTrackObject,
+  clientId: string
+): Promise<string | null> {
+  const transcodings = track.media?.transcodings ?? [];
+  if (transcodings.length === 0) return null;
+
+  // Prefer progressive MP3 first, then HLS MP3/AAC (ffmpeg handles both cleanly)
+  const ordered = [...transcodings].sort((a, b) => {
+    const score = (t: SoundCloudTranscoding) => {
+      const proto = t.format?.protocol ?? '';
+      const mime = t.format?.mime_type ?? '';
+      if (proto === 'progressive' && mime.includes('mpeg')) return 0;
+      if (proto === 'progressive') return 1;
+      if (proto === 'hls' && mime.includes('mpeg')) return 2;
+      if (proto === 'hls' && mime.includes('mp4')) return 3;
+      return 4;
+    };
+    return score(a) - score(b);
+  });
+
+  for (const tr of ordered) {
+    if (!tr.url || !isSafeHttpsUrl(tr.url)) continue;
+    try {
+      const sep = tr.url.includes('?') ? '&' : '?';
+      const infoRes = await fetch(`${tr.url}${sep}client_id=${encodeURIComponent(clientId)}`, {
+        signal: AbortSignal.timeout(6000),
+      });
+      if (!infoRes.ok) continue;
+      const data = (await infoRes.json()) as { url?: string };
+      if (data.url && isSafeHttpsUrl(data.url)) {
+        return data.url;
+      }
+    } catch {
+      // Try next transcoding
+    }
+  }
+  return null;
+}
+
+async function resolveSoundCloudStreamByUrl(
+  rawUrl: string
+): Promise<{ streamUrl: string; track?: SoundCloudTrackObject } | null> {
+  let clientId = await getSoundCloudClientId();
+  if (!clientId) return null;
+
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      const apiUrl = `https://api-v2.soundcloud.com/resolve?url=${encodeURIComponent(rawUrl)}&client_id=${encodeURIComponent(clientId)}`;
+      const res = await fetch(apiUrl, { signal: AbortSignal.timeout(7000) });
+      if ((res.status === 401 || res.status === 403) && attempt === 0) {
+        clientId = await getSoundCloudClientId(true);
+        if (!clientId) return null;
+        continue;
+      }
+      if (!res.ok) return null;
+      const scTrack = (await res.json()) as SoundCloudTrackObject;
+      const streamUrl = await pickSoundCloudStreamUrl(scTrack, clientId);
+      if (streamUrl) return { streamUrl, track: scTrack };
+      return null;
+    } catch {
+      return null;
+    }
+  }
+  return null;
+}
+
+async function searchSoundCloudStream(
+  query: string
+): Promise<{ streamUrl: string; track: SoundCloudTrackObject } | null> {
+  const cleaned = cleanSearchQuery(query) || query.trim();
+  if (!cleaned) return null;
+
+  let clientId = await getSoundCloudClientId();
+  if (!clientId) return null;
+
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      const apiUrl = `https://api-v2.soundcloud.com/search/tracks?q=${encodeURIComponent(cleaned)}&limit=8&client_id=${encodeURIComponent(clientId)}`;
+      const res = await fetch(apiUrl, { signal: AbortSignal.timeout(7000) });
+      if ((res.status === 401 || res.status === 403) && attempt === 0) {
+        clientId = await getSoundCloudClientId(true);
+        if (!clientId) return null;
+        continue;
+      }
+      if (!res.ok) return null;
+      const data = (await res.json()) as { collection?: SoundCloudTrackObject[] };
+      const candidates = (data.collection ?? []).filter(
+        (t) =>
+          t.media?.transcodings &&
+          t.media.transcodings.length > 0 &&
+          t.policy !== 'BLOCK' &&
+          t.policy !== 'SNIP'
+      );
+      // Prefer tracks >= 60s so we don't accidentally pick a tiny 30s preview clip
+      const fullCandidates = candidates.filter((t) => (t.duration ?? 0) >= 60_000);
+      const list = fullCandidates.length > 0 ? fullCandidates : candidates;
+
+      for (const candidate of list.slice(0, 4)) {
+        const streamUrl = await pickSoundCloudStreamUrl(candidate, clientId);
+        if (streamUrl) {
+          return { streamUrl, track: candidate };
+        }
+      }
+      return null;
+    } catch {
+      return null;
+    }
+  }
+  return null;
+}
+
+async function searchAudiusStream(
+  query: string
+): Promise<{ streamUrl: string; title: string; artist: string; durationSec: number | null; thumb: string | null } | null> {
+  const cleaned = cleanSearchQuery(query) || query.trim();
+  if (!cleaned) return null;
+
+  try {
+    const apiUrl = `https://discoveryprovider.audius.co/v1/tracks/search?query=${encodeURIComponent(cleaned)}&app_name=ViennaBot`;
+    const res = await fetch(apiUrl, { signal: AbortSignal.timeout(6000) });
+    if (!res.ok) return null;
+    const json = (await res.json()) as {
+      data?: Array<{
+        id?: string;
+        title?: string;
+        duration?: number;
+        user?: { name?: string };
+        artwork?: { '480x480'?: string };
+      }>;
+    };
+    const first = json.data?.find((t) => t.id && t.title);
+    if (!first?.id || !first.title) return null;
+    const streamUrl = `https://discoveryprovider.audius.co/v1/tracks/${encodeURIComponent(first.id)}/stream?app_name=ViennaBot`;
+    if (!isSafeHttpsUrl(streamUrl)) return null;
+    const thumb = first.artwork?.['480x480'] && isSafeHttpsUrl(first.artwork['480x480']) ? first.artwork['480x480'] : null;
+    return {
+      streamUrl,
+      title: first.title,
+      artist: first.user?.name || 'Audius',
+      durationSec: typeof first.duration === 'number' ? first.duration : null,
+      thumb,
+    };
+  } catch {
+    return null;
+  }
+}
+
 async function resolveSpotifyShortLink(shortUrl: string): Promise<string | null> {
   try {
     const res = await fetch(shortUrl, {
@@ -344,7 +573,6 @@ async function resolveSpotifyTracks(
     parsedItems = parseSpotifyEmbedHtml(html, effective.spotifyType as 'track' | 'playlist' | 'album');
   }
 
-  // Fallback to Spotify public oEmbed API if embed HTML structure changed
   if (parsedItems.length === 0) {
     const oembedUrl = `https://open.spotify.com/oembed?url=${encodeURIComponent(effective.url)}`;
     const oRes = await fetch(oembedUrl, { signal: AbortSignal.timeout(6000) });
@@ -377,18 +605,8 @@ async function resolveSpotifyTracks(
     durationFormatted: formatSeconds(item.durationSec),
     thumbnailUrl: item.thumbnailUrl,
     requestedBy,
-    audioLookupQuery: `${item.artist !== 'Spotify' ? item.artist + ' - ' : ''}${item.title} audio`,
+    audioLookupQuery: `${item.artist !== 'Spotify' ? item.artist + ' - ' : ''}${item.title}`,
   }));
-}
-
-function decodeHtmlEntities(input: string): string {
-  return input
-    .replace(/&amp;/g, '&')
-    .replace(/&quot;/g, '"')
-    .replace(/&#39;|&apos;/g, "'")
-    .replace(/&lt;/g, '<')
-    .replace(/&gt;/g, '>')
-    .trim();
 }
 
 async function resolveExternalPageAsSearchTrack(
@@ -413,6 +631,29 @@ async function resolveExternalPageAsSearchTrack(
   }
 
   if (source === 'soundcloud') {
+    // First try direct SoundCloud API v2 resolution for full metadata & native playback
+    const direct = await resolveSoundCloudStreamByUrl(targetUrl);
+    if (direct?.track?.title) {
+      const sc = direct.track;
+      const scTitle = direct.track.title.trim();
+      const durSec = typeof sc.duration === 'number' && sc.duration > 0 ? Math.round(sc.duration / 1000) : null;
+      const thumb = sc.artwork_url && isSafeHttpsUrl(sc.artwork_url) ? sc.artwork_url : null;
+      return [
+        {
+          id: crypto.randomUUID().slice(0, 8),
+          title: scTitle.slice(0, 180),
+          artist: (sc.user?.username ?? 'SoundCloud').trim().slice(0, 120),
+          url: sc.permalink_url && isSafeHttpsUrl(sc.permalink_url) ? sc.permalink_url : targetUrl,
+          source: 'soundcloud',
+          durationSec: durSec,
+          durationFormatted: formatSeconds(durSec),
+          thumbnailUrl: thumb,
+          requestedBy,
+          audioLookupQuery: `${scTitle} ${sc.user?.username ?? ''}`.trim(),
+        },
+      ];
+    }
+
     const oRes = await fetch(
       `https://soundcloud.com/oembed?format=json&url=${encodeURIComponent(targetUrl)}`,
       { signal: AbortSignal.timeout(6000) }
@@ -505,6 +746,7 @@ function mapYouTubeVideoToTrack(
     durationFormatted: video.durationFormatted || formatSeconds(durationSec),
     thumbnailUrl: thumb,
     requestedBy,
+    audioLookupQuery: cleanSearchQuery(title) || title,
   };
 }
 
@@ -565,10 +807,11 @@ export async function resolveMusicTracks(
       const d = info.videoDetails;
       const durationSec = Number(d.lengthSeconds) > 0 ? Number(d.lengthSeconds) : null;
       const thumb = d.thumbnails?.[d.thumbnails.length - 1]?.url ?? null;
+      const cleanTitle = (d.title || 'YouTube Audio').slice(0, 180);
       return [
         {
           id: crypto.randomUUID().slice(0, 8),
-          title: (d.title || 'YouTube Audio').slice(0, 180),
+          title: cleanTitle,
           artist: (d.author?.name || 'YouTube').slice(0, 120),
           url: d.url || detected.url,
           source: 'youtube',
@@ -576,25 +819,74 @@ export async function resolveMusicTracks(
           durationFormatted: formatSeconds(durationSec),
           thumbnailUrl: thumb && isSafeHttpsUrl(thumb) ? thumb : null,
           requestedBy,
+          audioLookupQuery: cleanSearchQuery(cleanTitle) || cleanTitle,
         },
       ];
     } catch {
-      const vid = await YouTube.getVideo(detected.url);
-      const mapped = vid ? mapYouTubeVideoToTrack(vid, requestedBy) : null;
-      if (!mapped) {
-        throw new Error('Video YouTube tidak ditemukan atau dibatasi usia/wilayah.');
+      // Fall back to metadata lookup via youtube-sr or oEmbed so SoundCloud fallback can play it!
+      const vid = await YouTube.getVideo(detected.url).catch(() => null);
+      if (vid) {
+        const mapped = mapYouTubeVideoToTrack(vid, requestedBy);
+        if (mapped) return [mapped];
       }
-      return [mapped];
+      const oRes = await fetch(
+        `https://www.youtube.com/oembed?url=${encodeURIComponent(detected.url)}&format=json`,
+        { signal: AbortSignal.timeout(5000) }
+      ).catch(() => null);
+      if (oRes?.ok) {
+        const oData = (await oRes.json()) as { title?: string; author_name?: string; thumbnail_url?: string };
+        if (oData.title?.trim()) {
+          const title = oData.title.trim().slice(0, 180);
+          return [
+            {
+              id: crypto.randomUUID().slice(0, 8),
+              title,
+              artist: (oData.author_name ?? 'YouTube').slice(0, 120),
+              url: detected.url,
+              source: 'youtube',
+              durationSec: null,
+              durationFormatted: 'LIVE / —',
+              thumbnailUrl: oData.thumbnail_url && isSafeHttpsUrl(oData.thumbnail_url) ? oData.thumbnail_url : null,
+              requestedBy,
+              audioLookupQuery: cleanSearchQuery(title) || title,
+            },
+          ];
+        }
+      }
+      throw new Error('Video YouTube tidak ditemukan atau dibatasi usia/wilayah.');
     }
   }
 
-  // Plain text search
-  const found = await YouTube.searchOne(detected.query);
+  // Plain text search: prefer YouTube metadata for great thumbnails/titles, with SoundCloud fallback
+  const found = await YouTube.searchOne(detected.query).catch(() => null);
   const mapped = found ? mapYouTubeVideoToTrack(found, requestedBy) : null;
-  if (!mapped) {
-    throw new Error(`Lagu dengan kata kunci "${detected.query}" tidak ditemukan.`);
+  if (mapped) {
+    mapped.audioLookupQuery = detected.query;
+    return [mapped];
   }
-  return [mapped];
+
+  const scFound = await searchSoundCloudStream(detected.query);
+  if (scFound) {
+    const sc = scFound.track;
+    const durSec = typeof sc.duration === 'number' && sc.duration > 0 ? Math.round(sc.duration / 1000) : null;
+    const thumb = sc.artwork_url && isSafeHttpsUrl(sc.artwork_url) ? sc.artwork_url : null;
+    return [
+      {
+        id: crypto.randomUUID().slice(0, 8),
+        title: (sc.title || detected.query).slice(0, 180),
+        artist: (sc.user?.username || 'SoundCloud').slice(0, 120),
+        url: sc.permalink_url && isSafeHttpsUrl(sc.permalink_url) ? sc.permalink_url : `https://soundcloud.com/search?q=${encodeURIComponent(detected.query)}`,
+        source: 'soundcloud',
+        durationSec: durSec,
+        durationFormatted: formatSeconds(durSec),
+        thumbnailUrl: thumb,
+        requestedBy,
+        audioLookupQuery: detected.query,
+      },
+    ];
+  }
+
+  throw new Error(`Lagu dengan kata kunci "${detected.query}" tidak ditemukan.`);
 }
 
 function cleanupCurrentStream(session: GuildMusicSession): void {
@@ -639,7 +931,10 @@ function scheduleIdleDisconnect(session: GuildMusicSession): void {
 
 function spawnFfmpegPcmResource(
   session: GuildMusicSession,
-  input: { kind: 'pipe'; stream: NodeJS.ReadableStream } | { kind: 'url'; url: string }
+  input:
+    | { kind: 'pipe'; stream: NodeJS.ReadableStream }
+    | { kind: 'url'; url: string }
+    | { kind: 'test_tone' }
 ): AudioResource {
   const args =
     input.kind === 'pipe'
@@ -657,28 +952,46 @@ function spawnFfmpegPcmResource(
           '2',
           'pipe:1',
         ]
-      : [
-          '-loglevel',
-          'error',
-          '-reconnect',
-          '1',
-          '-reconnect_streamed',
-          '1',
-          '-reconnect_delay_max',
-          '5',
-          '-protocol_whitelist',
-          'https,tls,tcp,crypto',
-          '-i',
-          input.url,
-          '-vn',
-          '-f',
-          's16le',
-          '-ar',
-          '48000',
-          '-ac',
-          '2',
-          'pipe:1',
-        ];
+      : input.kind === 'test_tone'
+        ? [
+            '-loglevel',
+            'error',
+            '-f',
+            'lavfi',
+            '-i',
+            'sine=frequency=523.25:duration=2.5',
+            '-af',
+            'volume=0.35,afade=t=in:ss=0:d=0.2,afade=t=out:st=2.0:d=0.5',
+            '-f',
+            's16le',
+            '-ar',
+            '48000',
+            '-ac',
+            '2',
+            'pipe:1',
+          ]
+        : [
+            '-loglevel',
+            'error',
+            '-reconnect',
+            '1',
+            '-reconnect_streamed',
+            '1',
+            '-reconnect_delay_max',
+            '5',
+            '-protocol_whitelist',
+            FFMPEG_PROTOCOL_WHITELIST,
+            '-i',
+            input.url,
+            '-vn',
+            '-f',
+            's16le',
+            '-ar',
+            '48000',
+            '-ac',
+            '2',
+            'pipe:1',
+          ];
 
   const ffmpeg = spawn('ffmpeg', args, {
     shell: false,
@@ -686,13 +999,23 @@ function spawnFfmpegPcmResource(
   });
 
   session.currentProcess = ffmpeg;
+  let stderrTail = '';
 
   ffmpeg.on('error', (err) => {
     session.lastError = `FFmpeg gagal dijalankan: ${err.message}`;
+    session.onLog?.('FFmpeg error', err.message);
   });
 
-  ffmpeg.stderr.on('data', () => {
-    // Drain stderr to prevent buffer stall
+  ffmpeg.stderr.on('data', (chunk: Buffer) => {
+    stderrTail = (stderrTail + chunk.toString('utf8')).slice(-300);
+  });
+
+  ffmpeg.on('close', (code) => {
+    if (code && code !== 0 && !session.destroyed && session.currentProcess === ffmpeg) {
+      const detail = stderrTail.trim() || `FFmpeg exited with code ${code}`;
+      session.lastError = detail;
+      session.onLog?.('Audio stream berhenti error', detail);
+    }
   });
 
   ffmpeg.stdin.on('error', () => {
@@ -726,43 +1049,113 @@ function spawnFfmpegPcmResource(
 async function resolvePlayableResource(
   session: GuildMusicSession,
   track: InternalTrack
-): Promise<AudioResource> {
+): Promise<{ resource: AudioResource; engineLabel: string }> {
+  // 1. Direct HTTPS audio file / stream
   if (track.source === 'direct') {
     if (!isSafeHttpsUrl(track.url)) {
       throw new Error('URL audio langsung tidak aman.');
     }
-    return spawnFfmpegPcmResource(session, { kind: 'url', url: track.url });
+    return {
+      resource: spawnFfmpegPcmResource(session, { kind: 'url', url: track.url }),
+      engineLabel: 'Direct Audio',
+    };
   }
 
-  let youtubeUrl = track.source === 'youtube' ? track.url : '';
-  if (!youtubeUrl) {
-    const query = track.audioLookupQuery || `${track.artist} - ${track.title}`;
-    const result = await YouTube.searchOne(query);
-    if (!result?.url) {
-      throw new Error(`Audio pengganti untuk "${track.title}" tidak ditemukan.`);
-    }
-    youtubeUrl = result.url;
-    if (!track.thumbnailUrl && result.thumbnail?.url && isSafeHttpsUrl(result.thumbnail.url)) {
-      track.thumbnailUrl = result.thumbnail.url;
-    }
-    if (!track.durationSec && result.duration > 0) {
-      track.durationSec = Math.round(result.duration / 1000);
-      track.durationFormatted = result.durationFormatted || formatSeconds(track.durationSec);
+  // 2. Direct SoundCloud link -> native SoundCloud stream first!
+  if (track.source === 'soundcloud' && isSafeHttpsUrl(track.url) && SOUNDCLOUD_HOSTS.has(new URL(track.url).hostname.toLowerCase())) {
+    const scDirect = await resolveSoundCloudStreamByUrl(track.url);
+    if (scDirect?.streamUrl) {
+      return {
+        resource: spawnFfmpegPcmResource(session, { kind: 'url', url: scDirect.streamUrl }),
+        engineLabel: 'SoundCloud',
+      };
     }
   }
 
-  const ytdl = getYtdl();
-  const info = await ytdl.getInfo(youtubeUrl);
-  const audioStream = ytdl.download(info, {
-    quality: Quality.HighestAudio,
-    filter: { hasAudio: true, hasVideo: false },
-  });
+  // 3. Try YouTube stream when we have a YouTube URL or search query
+  const lookupQuery = track.audioLookupQuery || `${track.artist} ${track.title}`.trim();
+  const attemptYouTube = async (ytUrl: string): Promise<AudioResource> => {
+    const ytdl = getYtdl();
+    const info = await ytdl.getInfo(ytUrl);
+    const audioStream = ytdl.download(info, {
+      quality: Quality.HighestAudio,
+      filter: { hasAudio: true, hasVideo: false },
+    });
+    return spawnFfmpegPcmResource(session, { kind: 'pipe', stream: audioStream });
+  };
 
-  return spawnFfmpegPcmResource(session, { kind: 'pipe', stream: audioStream });
+  let ytFailureReason = '';
+  if (track.source === 'youtube') {
+    try {
+      const resource = await attemptYouTube(track.url);
+      return { resource, engineLabel: 'YouTube' };
+    } catch (err) {
+      ytFailureReason = err instanceof Error ? err.message : String(err);
+    }
+  } else if (lookupQuery) {
+    try {
+      const found = await YouTube.searchOne(lookupQuery);
+      if (found?.url) {
+        if (!track.thumbnailUrl && found.thumbnail?.url && isSafeHttpsUrl(found.thumbnail.url)) {
+          track.thumbnailUrl = found.thumbnail.url;
+        }
+        if (!track.durationSec && found.duration > 0) {
+          track.durationSec = Math.round(found.duration / 1000);
+          track.durationFormatted = found.durationFormatted || formatSeconds(track.durationSec);
+        }
+        const resource = await attemptYouTube(found.url);
+        return { resource, engineLabel: 'YouTube' };
+      }
+    } catch (err) {
+      ytFailureReason = err instanceof Error ? err.message : String(err);
+    }
+  }
+
+  // 4. Fallback #1: SoundCloud full-track HLS/MP3 (never blocked by YouTube bot-check!)
+  if (lookupQuery) {
+    const scFallback = await searchSoundCloudStream(lookupQuery);
+    if (scFallback?.streamUrl) {
+      if (!track.thumbnailUrl && scFallback.track.artwork_url && isSafeHttpsUrl(scFallback.track.artwork_url)) {
+        track.thumbnailUrl = scFallback.track.artwork_url;
+      }
+      if (!track.durationSec && typeof scFallback.track.duration === 'number' && scFallback.track.duration > 0) {
+        track.durationSec = Math.round(scFallback.track.duration / 1000);
+        track.durationFormatted = formatSeconds(track.durationSec);
+      }
+      return {
+        resource: spawnFfmpegPcmResource(session, { kind: 'url', url: scFallback.streamUrl }),
+        engineLabel: 'SoundCloud',
+      };
+    }
+  }
+
+  // 5. Fallback #2: Audius open streaming API
+  if (lookupQuery) {
+    const audiusFallback = await searchAudiusStream(lookupQuery);
+    if (audiusFallback?.streamUrl) {
+      if (!track.thumbnailUrl && audiusFallback.thumb) {
+        track.thumbnailUrl = audiusFallback.thumb;
+      }
+      if (!track.durationSec && audiusFallback.durationSec) {
+        track.durationSec = audiusFallback.durationSec;
+        track.durationFormatted = formatSeconds(audiusFallback.durationSec);
+      }
+      return {
+        resource: spawnFfmpegPcmResource(session, { kind: 'url', url: audiusFallback.streamUrl }),
+        engineLabel: 'Audius',
+      };
+    }
+  }
+
+  throw new Error(
+    ytFailureReason.includes('not a bot')
+      ? `YouTube memblokir IP server untuk lagu "${track.title}" dan alternatif tidak ditemukan di SoundCloud/Audius.`
+      : `Tidak dapat memutar audio untuk "${track.title}" (${ytFailureReason || 'sumber tidak tersedia'}).`
+  );
 }
 
-async function playNextTrack(session: GuildMusicSession): Promise<void> {
-  if (session.destroyed) return;
+async function playNextTrack(session: GuildMusicSession): Promise<string | null> {
+  if (session.destroyed) return 'Sesi voice sudah berakhir.';
   cleanupCurrentStream(session);
 
   const next = session.queue.shift() ?? null;
@@ -770,7 +1163,7 @@ async function playNextTrack(session: GuildMusicSession): Promise<void> {
     session.nowPlaying = null;
     session.state = 'idle';
     scheduleIdleDisconnect(session);
-    return;
+    return null;
   }
 
   clearIdleTimer(session);
@@ -779,15 +1172,19 @@ async function playNextTrack(session: GuildMusicSession): Promise<void> {
   session.lastError = null;
 
   try {
-    const resource = await resolvePlayableResource(session, next);
+    const { resource, engineLabel } = await resolvePlayableResource(session, next);
     if (session.destroyed) {
       cleanupCurrentStream(session);
-      return;
+      return 'Sesi voice sudah berakhir.';
     }
     session.player.play(resource);
     session.state = 'playing';
     session.consecutiveErrors = 0;
-    session.onLog?.(`Memutar: ${next.title}`, `${next.source.toUpperCase()} • ${next.requestedBy}`);
+    session.onLog?.(
+      `Memutar: ${next.title}`,
+      `via ${engineLabel} • ${next.requestedBy} • #${session.voiceChannelName}`
+    );
+    return null;
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
     session.lastError = msg;
@@ -795,13 +1192,39 @@ async function playNextTrack(session: GuildMusicSession): Promise<void> {
     session.onLog?.('Gagal memutar lagu', `${next.title}: ${msg}`);
     cleanupCurrentStream(session);
     if (session.consecutiveErrors < 3 && session.queue.length > 0) {
-      await playNextTrack(session);
-    } else {
-      session.nowPlaying = null;
-      session.state = 'idle';
-      scheduleIdleDisconnect(session);
+      return playNextTrack(session);
     }
+    session.nowPlaying = null;
+    session.state = 'idle';
+    scheduleIdleDisconnect(session);
+    return msg;
   }
+}
+
+export async function playVoiceTestTone(
+  guild: Guild,
+  voiceChannel: VoiceBasedChannel,
+  onLog?: MusicLogFn
+): Promise<MusicGuildSnapshot> {
+  const session = await joinGuildVoiceChannel(guild, voiceChannel, { onLog });
+  cleanupCurrentStream(session);
+  clearIdleTimer(session);
+  session.nowPlaying = {
+    id: 'test-tone',
+    title: 'Tes Nada Audio (523 Hz)',
+    artist: 'Vienna Bot Diagnostic',
+    url: 'https://discord.com',
+    source: 'direct',
+    durationSec: 3,
+    durationFormatted: '0:03',
+    thumbnailUrl: null,
+    requestedBy: 'Diagnostik Audio',
+  };
+  const resource = spawnFfmpegPcmResource(session, { kind: 'test_tone' });
+  session.player.play(resource);
+  session.state = 'playing';
+  session.onLog?.('Tes nada audio diputar', `#${voiceChannel.name}`);
+  return getMusicSnapshot(guild.id);
 }
 
 export async function joinGuildVoiceChannel(
@@ -810,6 +1233,20 @@ export async function joinGuildVoiceChannel(
   options?: { textChannelId?: string | null; onLog?: MusicLogFn }
 ): Promise<GuildMusicSession> {
   ensureSodiumReady();
+
+  // Check bot voice permissions explicitly so users get actionable errors instead of silence
+  const me = guild.members?.me;
+  if (me && typeof voiceChannel.permissionsFor === 'function') {
+    const perms = voiceChannel.permissionsFor(me);
+    if (perms) {
+      if (!perms.has(PermissionFlagsBits.Connect)) {
+        throw new Error(`Bot tidak punya izin **Connect** di voice channel #${voiceChannel.name}.`);
+      }
+      if (voiceChannel.type === ChannelType.GuildVoice && !perms.has(PermissionFlagsBits.Speak)) {
+        throw new Error(`Bot tidak punya izin **Speak** di voice channel #${voiceChannel.name}.`);
+      }
+    }
+  }
 
   const existing = sessions.get(guild.id);
   if (existing && !existing.destroyed) {
@@ -827,11 +1264,14 @@ export async function joinGuildVoiceChannel(
         channelId: voiceChannel.id,
         guildId: guild.id,
         adapterCreator: guild.voiceAdapterCreator as unknown as DiscordGatewayAdapterCreator,
-        selfDeaf: true,
+        selfDeaf: false,
         selfMute: false,
       });
       existing.connection = moved;
       moved.subscribe(existing.player);
+    }
+    if (voiceChannel.type === ChannelType.GuildStageVoice) {
+      await guild.members.me?.voice?.setSuppressed(false).catch(() => undefined);
     }
     return existing;
   }
@@ -840,12 +1280,12 @@ export async function joinGuildVoiceChannel(
     channelId: voiceChannel.id,
     guildId: guild.id,
     adapterCreator: guild.voiceAdapterCreator as unknown as DiscordGatewayAdapterCreator,
-    selfDeaf: true,
+    selfDeaf: false,
     selfMute: false,
   });
 
   const player = createAudioPlayer({
-    behaviors: { noSubscriber: NoSubscriberBehavior.Pause },
+    behaviors: { noSubscriber: NoSubscriberBehavior.Play },
   });
 
   const session: GuildMusicSession = {
@@ -860,7 +1300,7 @@ export async function joinGuildVoiceChannel(
     currentSourceStream: null,
     nowPlaying: null,
     queue: [],
-    volume: 80,
+    volume: 85,
     loopMode: 'off',
     state: 'idle',
     lastError: null,
@@ -887,6 +1327,7 @@ export async function joinGuildVoiceChannel(
 
   connection.on('error', (err) => {
     session.lastError = `Voice connection error: ${err.message}`;
+    session.onLog?.('Voice connection error', err.message);
   });
 
   player.on(AudioPlayerStatus.Playing, () => {
@@ -904,7 +1345,7 @@ export async function joinGuildVoiceChannel(
   player.on(AudioPlayerStatus.Idle, () => {
     if (session.destroyed) return;
     const finished = session.nowPlaying;
-    if (finished) {
+    if (finished && finished.id !== 'test-tone') {
       if (session.loopMode === 'track') {
         session.queue.unshift(finished);
       } else if (session.loopMode === 'queue') {
@@ -923,7 +1364,10 @@ export async function joinGuildVoiceChannel(
 
   try {
     await entersState(connection, VoiceConnectionStatus.Ready, 15_000);
-  } catch (err) {
+    if (voiceChannel.type === ChannelType.GuildStageVoice) {
+      await guild.members.me?.voice?.setSuppressed(false).catch(() => undefined);
+    }
+  } catch {
     leaveGuildVoice(guild.id);
     throw new Error(
       `Bot gagal masuk ke voice channel #${voiceChannel.name}. Pastikan bot punya izin Connect & Speak.`
@@ -969,7 +1413,7 @@ export async function enqueueAndPlayTracks(
   voiceChannel: VoiceBasedChannel,
   tracks: InternalTrack[],
   options?: { textChannel?: TextBasedChannel | null; onLog?: MusicLogFn }
-): Promise<{ session: GuildMusicSession; added: number; startedNow: boolean }> {
+): Promise<{ session: GuildMusicSession; added: number; startedNow: boolean; playError: string | null }> {
   const session = await joinGuildVoiceChannel(guild, voiceChannel, {
     textChannelId: options?.textChannel?.id ?? undefined,
     onLog: options?.onLog,
@@ -985,14 +1429,16 @@ export async function enqueueAndPlayTracks(
   clearIdleTimer(session);
 
   const shouldStart = !session.nowPlaying && session.state === 'idle';
+  let playError: string | null = null;
   if (shouldStart) {
-    await playNextTrack(session);
+    playError = await playNextTrack(session);
   }
 
   return {
     session,
     added: toAdd.length,
-    startedNow: shouldStart,
+    startedNow: shouldStart && !playError,
+    playError,
   };
 }
 
@@ -1107,7 +1553,7 @@ export function getMusicSnapshot(guildId: string): MusicGuildSnapshot {
       voiceChannelId: null,
       voiceChannelName: null,
       state: 'idle',
-      volume: 80,
+      volume: 85,
       loopMode: 'off',
       nowPlaying: null,
       queue: [],
