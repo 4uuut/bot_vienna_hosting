@@ -17,6 +17,7 @@ import {
   handleButton,
   handleGuildMemberAdd,
   handleGuildMemberRemove,
+  handleInteractionCreate,
   handleMessageCreate,
   handleModalSubmit,
   handleSlashCommand,
@@ -27,6 +28,7 @@ import {
   refreshSavedPanelsOnStartup,
   renderInviterText,
   renderWelcomeText,
+  resolveInvoiceQrisConfig,
   resolveSellerMember,
   sanitizeSellerName,
 } from '../bot/handlers.ts';
@@ -43,7 +45,10 @@ import {
   detectMusicQueryKind,
   formatSeconds,
   getMusicSnapshot,
+  isFullLengthSoundCloudTrack,
+  isShortPreviewTitle,
   parseSpotifyEmbedHtml,
+  scoreTrackCandidate,
 } from '../bot/music.ts';
 import {
   fetchCachedImageAttachment,
@@ -1368,7 +1373,11 @@ test('handleGuildMemberAdd sends bolded Welcome + banner & Inviter log, and /wel
 test('manual product publishes to chosen channel, Buy auto-creates format + QRIS invoice, and requesting kris sends saved QRIS', async (t) => {
   const previousFetch = global.fetch;
   const pixel = createCanvas(2, 2).toBuffer('image/png');
-  global.fetch = async () => new Response(new Uint8Array(pixel), { headers: { 'content-type': 'image/png' } });
+  const fetchedUrls: string[] = [];
+  global.fetch = async (input: string | URL | Request) => {
+    fetchedUrls.push(String(input));
+    return new Response(new Uint8Array(pixel), { headers: { 'content-type': 'image/png' } });
+  };
   t.after(() => {
     global.fetch = previousFetch;
   });
@@ -1377,7 +1386,7 @@ test('manual product publishes to chosen channel, Buy auto-creates format + QRIS
   const client = makeMockClient();
   const guild = makeMockGuild('guild-manual-product-flow');
   const gData = ensureGuildData(ctx.getStore(), guild.id);
-  gData.qrisImageUrl = 'https://cdn.example/saved-qris.png';
+  gData.qrisImageUrl = 'https://cdn.example/server-default-qris.png';
   gData.ticket.purchaseCategoryId = 'cat-purchase-prod';
 
   const product = {
@@ -1389,6 +1398,7 @@ test('manual product publishes to chosen channel, Buy auto-creates format + QRIS
     imageUrl: '',
     channelId: 'showcase-ch',
     footer: 'Powered by Vienna • Support Server',
+    sellerQrisUrl: 'https://cdn.example/seller-own-qris.png',
     messageId: null,
     createdAt: Date.now(),
     updatedAt: Date.now(),
@@ -1500,6 +1510,9 @@ test('manual product publishes to chosen channel, Buy auto-creates format + QRIS
   assert.match(qrisCardJson, /Completed Pack \[COMP-01\]/);
   assert.match(qrisCardJson, /vienna_qris_submit:/);
   assert.equal((ticketChannelMsgs[1].files as unknown[]).length, 1);
+  assert.ok(fetchedUrls.includes('https://cdn.example/seller-own-qris.png'));
+  assert.ok(!fetchedUrls.includes('https://cdn.example/server-default-qris.png'));
+  assert.match(qrisCardJson, /QRIS Penanggung Jawab Produk/);
   assert.equal(gData.invoices.length, 1);
 });
 
@@ -2060,6 +2073,8 @@ test('buildFfmpegOpusArgs uses native libopus Ogg, HLS-safe flags, and strict pr
   assert.ok(hlsArgs.includes('ogg'));
   assert.ok(hlsArgs.includes('-rw_timeout'));
   assert.ok(hlsArgs.includes('-http_seekable'));
+  assert.ok(hlsArgs.includes('-http_persistent'));
+  assert.equal(hlsArgs[hlsArgs.indexOf('-http_persistent') + 1], '0');
   assert.ok(!hlsArgs.includes('-reconnect_streamed'));
   const hlsWhitelistIdx = hlsArgs.indexOf('-protocol_whitelist');
   assert.ok(hlsWhitelistIdx >= 0);
@@ -2082,6 +2097,242 @@ test('buildFfmpegOpusArgs uses native libopus Ogg, HLS-safe flags, and strict pr
   assert.ok(pipeArgs.includes('libopus'));
   assert.ok(pipeArgs.includes('ogg'));
   assert.ok(pipeArgs.includes('volume=1.20'));
+});
+
+test('seller QRIS overrides server QRIS, never leaks server QRIS when missing, and QRIS/ticket buttons deduplicate', async () => {
+  const ctx = createRuntimeContext();
+  const client = makeMockClient();
+  const guild = makeMockGuild('guild-seller-qris');
+  const gData = ensureGuildData(ctx.getStore(), guild.id);
+  gData.qrisImageUrl = 'https://cdn.example.com/server-discord-qris.png';
+
+  const prodWithQris = {
+    id: 'prod-qris-1',
+    code: 'QRIS1',
+    name: 'Akun Premium',
+    price: 50000,
+    description: 'Siap pakai',
+    imageUrl: '',
+    channelId: 'ch-cat',
+    footer: 'Vienna',
+    sellerName: '@penjual_a',
+    sellerUserId: '123456789012345678',
+    sellerQrisUrl: '/api/bot/assets/sellerqrisurl-abc123def456.png',
+    messageId: null,
+    createdAt: Date.now(),
+    updatedAt: Date.now(),
+  };
+  const prodWithoutQris = {
+    id: 'prod-qris-2',
+    code: 'QRIS2',
+    name: 'Jasa Edit',
+    price: 25000,
+    description: 'Cepat',
+    imageUrl: '',
+    channelId: 'ch-cat',
+    footer: 'Vienna',
+    sellerName: '@penjual_b',
+    sellerUserId: '223456789012345678',
+    messageId: null,
+    createdAt: Date.now(),
+    updatedAt: Date.now(),
+  };
+  gData.products.push(prodWithQris, prodWithoutQris);
+
+  const cfgWithSellerQris = resolveInvoiceQrisConfig({
+    guildId: guild.id,
+    gData,
+    invoice: {
+      id: 'inv-1',
+      ticketCode: 'TK1',
+      channelId: 'ch-t1',
+      invoiceMessageId: '',
+      reviewMessageId: null,
+      buyerId: 'buyer-1',
+      submittedById: null,
+      product: 'Akun Premium [QRIS1]',
+      productId: prodWithQris.id,
+      productCode: prodWithQris.code,
+      amount: 50000,
+      proofUrl: null,
+      status: 'unpaid',
+      createdAt: Date.now(),
+      updatedAt: Date.now(),
+    },
+  });
+  assert.equal(cfgWithSellerQris.source, 'seller');
+  assert.equal(cfgWithSellerQris.url, prodWithQris.sellerQrisUrl);
+
+  // When a catalog product has NO seller QRIS, do NOT fall back to the server Discord QRIS.
+  const cfgMissingSellerQris = resolveInvoiceQrisConfig({
+    guildId: guild.id,
+    gData,
+    invoice: {
+      id: 'inv-2',
+      ticketCode: 'TK2',
+      channelId: 'ch-t2',
+      invoiceMessageId: '',
+      reviewMessageId: null,
+      buyerId: 'buyer-2',
+      submittedById: null,
+      product: 'Jasa Edit [QRIS2]',
+      productId: prodWithoutQris.id,
+      productCode: prodWithoutQris.code,
+      amount: 25000,
+      proofUrl: null,
+      status: 'unpaid',
+      createdAt: Date.now(),
+      updatedAt: Date.now(),
+    },
+  });
+  assert.equal(cfgMissingSellerQris.source, 'seller_missing');
+  assert.equal(cfgMissingSellerQris.url, '');
+
+  // Ad-hoc invoice (no product) still uses store QRIS fallback.
+  const cfgAdHoc = resolveInvoiceQrisConfig({
+    guildId: guild.id,
+    gData,
+    invoice: {
+      id: 'inv-3',
+      ticketCode: 'TK3',
+      channelId: 'ch-t3',
+      invoiceMessageId: '',
+      reviewMessageId: null,
+      buyerId: 'buyer-3',
+      submittedById: null,
+      product: 'Order Custom',
+      amount: 10000,
+      proofUrl: null,
+      status: 'unpaid',
+      createdAt: Date.now(),
+      updatedAt: Date.now(),
+    },
+  });
+  assert.equal(cfgAdHoc.source, 'store');
+  assert.equal(cfgAdHoc.url, gData.qrisImageUrl);
+
+  // Pressing the same QRIS button twice (or duplicate interaction ID) only sends 1 QRIS card.
+  let sentCount = 0;
+  const sentPayloads: Array<Record<string, unknown>> = [];
+  const fakeChannel = {
+    id: 'ch-dedupe-qris',
+    isTextBased: () => true,
+    send: async (payload: Record<string, unknown>) => {
+      sentCount += 1;
+      sentPayloads.push(payload);
+      await new Promise((r) => setTimeout(r, 25));
+      return { id: `msg-qris-${sentCount}` };
+    },
+  };
+  gData.invoices.push({
+    id: 'inv-dedupe',
+    ticketCode: 'TKD1',
+    channelId: fakeChannel.id,
+    invoiceMessageId: '',
+    reviewMessageId: null,
+    buyerId: 'buyer-dedupe',
+    submittedById: null,
+    product: 'Jasa Edit [QRIS2]',
+    productId: prodWithoutQris.id,
+    productCode: prodWithoutQris.code,
+    amount: 25000,
+    proofUrl: null,
+    status: 'unpaid',
+    createdAt: Date.now(),
+    updatedAt: Date.now(),
+  });
+
+  const makeQrisButtonInteraction = (interactionId: string) => ({
+    id: interactionId,
+    customId: 'vienna_ticket_qris:inv-dedupe',
+    guild,
+    channelId: fakeChannel.id,
+    channel: fakeChannel,
+    user: { id: 'buyer-dedupe', tag: 'Buyer#1' },
+    member: { id: 'buyer-dedupe', guild, permissions: '0', roles: [] },
+    deferred: false,
+    replied: false,
+    isChatInputCommand: () => false,
+    isButton: () => true,
+    isModalSubmit: () => false,
+    isChannelSelectMenu: () => false,
+    isRoleSelectMenu: () => false,
+    isStringSelectMenu: () => false,
+    isRepliable: () => true,
+    deferReply: async function () { this.deferred = true; },
+    editReply: async () => {},
+    reply: async function () { this.replied = true; },
+  });
+
+  // 1) Duplicate interaction ID ignored
+  await Promise.all([
+    handleInteractionCreate(client as never, makeQrisButtonInteraction('int-same-1') as never, ctx),
+    handleInteractionCreate(client as never, makeQrisButtonInteraction('int-same-1') as never, ctx),
+  ]);
+  assert.equal(sentCount, 1);
+
+  // 2) Rapid double click with different interaction IDs deduplicated within 5s window
+  await handleInteractionCreate(client as never, makeQrisButtonInteraction('int-rapid-2') as never, ctx);
+  assert.equal(sentCount, 1);
+  assert.match(JSON.stringify(sentPayloads[0].components), /QRIS penanggung jawab/);
+});
+
+test('music search filters out snipped previews and ranks full-length matching tracks ahead of 60s clips or compilations', () => {
+  assert.equal(isShortPreviewTitle('Tulus - Hati Hati Di Jalan (Preview 1 menit)', 'Tulus Hati Hati Di Jalan'), true);
+  assert.equal(isShortPreviewTitle('Tulus - Hati Hati Di Jalan (Preview 1 menit)', 'Hati Hati Di Jalan preview'), false);
+
+  // Reject SNIP / truncated / snipped transcoding tracks
+  assert.equal(
+    isFullLengthSoundCloudTrack({
+      title: 'Song A',
+      duration: 30_000,
+      full_duration: 210_000,
+      policy: 'ALLOW',
+      media: { transcodings: [{ url: 'https://api-v2.soundcloud.com/media/1', format: { protocol: 'hls', mime_type: 'audio/mp4' } }] },
+    }),
+    false
+  );
+  assert.equal(
+    isFullLengthSoundCloudTrack({
+      title: 'Song B',
+      duration: 240_000,
+      full_duration: 240_000,
+      policy: 'ALLOW',
+      media: { transcodings: [{ url: 'https://api-v2.soundcloud.com/media/2', snipped: true, format: { protocol: 'hls', mime_type: 'audio/mp4' } }] },
+    }),
+    false
+  );
+  assert.equal(
+    isFullLengthSoundCloudTrack({
+      title: 'Song C Full',
+      duration: 242_000,
+      full_duration: 242_000,
+      policy: 'ALLOW',
+      media: { transcodings: [{ url: 'https://api-v2.soundcloud.com/media/3', snipped: false, format: { protocol: 'hls', mime_type: 'audio/mp4' } }] },
+    }),
+    true
+  );
+
+  const fullScore = scoreTrackCandidate({
+    title: 'TULUS - Hati-Hati di Jalan',
+    durationSec: 242,
+    query: 'Tulus Hati Hati di Jalan',
+    expectedDurationSec: 245,
+  });
+  const clipScore = scoreTrackCandidate({
+    title: 'TULUS - Hati-Hati di Jalan (60s Preview)',
+    durationSec: 60,
+    query: 'Tulus Hati Hati di Jalan',
+    expectedDurationSec: 245,
+  });
+  const compilationScore = scoreTrackCandidate({
+    title: 'HATI HATI DI JALAN',
+    durationSec: 2760,
+    query: 'Tulus Hati Hati di Jalan',
+    expectedDurationSec: 245,
+  });
+  assert.ok(fullScore > clipScore);
+  assert.ok(fullScore > compilationScore);
 });
 
 

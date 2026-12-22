@@ -557,6 +557,7 @@ app.post('/api/bot/upload-asset', express.json({ limit: '10mb' }), (req: Request
     'qrisImageUrl',
     'paymentLogImageUrl',
     'productImageUrl',
+    'sellerQrisUrl',
   ]);
   if (!allowedFields.has(field)) {
     res.status(400).json({ error: 'Jenis aset upload tidak valid.' });
@@ -958,6 +959,21 @@ app.post('/api/bot/products', async (req: Request, res: Response) => {
     imageUrl = resolved.imageUrl ?? rawImageUrl;
   }
 
+  const rawSellerQrisUrl = typeof body.sellerQrisUrl === 'string' ? body.sellerQrisUrl.trim() : '';
+  let sellerQrisUrl = '';
+  if (rawSellerQrisUrl) {
+    if (isLocalUploadedAssetPath(rawSellerQrisUrl)) {
+      sellerQrisUrl = rawSellerQrisUrl;
+    } else {
+      const resolved = await resolveImageOrPinterestUrl(rawSellerQrisUrl);
+      if (!resolved.ok) {
+        res.status(400).json({ error: resolved.error ?? 'URL QRIS penanggung jawab tidak valid (harus HTTPS atau upload langsung).' });
+        return;
+      }
+      sellerQrisUrl = resolved.imageUrl ?? rawSellerQrisUrl;
+    }
+  }
+
   const footer =
     typeof body.footer === 'string' && body.footer.trim()
       ? body.footer.trim().slice(0, 120)
@@ -995,6 +1011,7 @@ app.post('/api/bot/products', async (req: Request, res: Response) => {
     footer,
     ...(sellerName ? { sellerName } : {}),
     ...(sellerUserId ? { sellerUserId } : {}),
+    ...(sellerQrisUrl ? { sellerQrisUrl } : {}),
     messageId: null,
     createdAt: now,
     updatedAt: now,
@@ -1107,6 +1124,22 @@ app.put('/api/bot/products/:id', async (req: Request, res: Response) => {
         return;
       }
       imageUrl = resolved.imageUrl ?? raw;
+    }
+  }
+
+  if (typeof body.sellerQrisUrl === 'string') {
+    const rawQris = body.sellerQrisUrl.trim();
+    if (!rawQris) {
+      delete existing.sellerQrisUrl;
+    } else if (isLocalUploadedAssetPath(rawQris)) {
+      existing.sellerQrisUrl = rawQris;
+    } else {
+      const resolved = await resolveImageOrPinterestUrl(rawQris);
+      if (!resolved.ok) {
+        res.status(400).json({ error: resolved.error ?? 'URL QRIS penanggung jawab tidak valid.' });
+        return;
+      }
+      existing.sellerQrisUrl = resolved.imageUrl ?? rawQris;
     }
   }
 

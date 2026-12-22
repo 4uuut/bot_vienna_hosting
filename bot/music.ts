@@ -95,6 +95,11 @@ const sessions = new Map<string, GuildMusicSession>();
 let sharedYtdl: Ytdl | null = null;
 let sodiumReadyStarted = false;
 let cachedScClientId: { id: string; fetchedAt: number } | null = null;
+let youtubeAudioBlockedUntil = 0;
+const YOUTUBE_AUDIO_COOLDOWN_MS = 15 * 60 * 1000;
+const YOUTUBE_INFO_TIMEOUT_MS = 10_000;
+// Hold ~12 minutes of 128 kbps Ogg/Opus in memory so FFmpeg downloads the full track without stalling on 60s proxy keep-alive timeouts.
+const AUDIO_PASSTHROUGH_HIGH_WATER_MARK = 12 * 1024 * 1024;
 
 function ensureSodiumReady(): void {
   if (sodiumReadyStarted) return;
@@ -340,6 +345,8 @@ function cleanSearchQuery(raw: string): string {
 
 interface SoundCloudTranscoding {
   url?: string;
+  snipped?: boolean;
+  preset?: string;
   format?: {
     protocol?: string;
     mime_type?: string;
@@ -355,6 +362,85 @@ interface SoundCloudTrackObject {
   policy?: string;
   user?: { username?: string };
   media?: { transcodings?: SoundCloudTranscoding[] };
+}
+
+const PREVIEW_TITLE_RX = /\b(preview|snippet|teaser|sample|ringtone|cut|demo|trailer|1\s*menit|30\s*s|60\s*s|30\s*sec|60\s*sec|#?shorts?)\b/i;
+const ALT_VERSION_RX = /\b(remix|bootleg|koplo|dangdut|cover|slowed|speed\s*up|sped\s*up|reverb|mashup|edit|karaoke|instrumental|8d|nightcore|dj)\b/i;
+
+export function isShortPreviewTitle(title: string, query: string): boolean {
+  if (!title) return false;
+  if (PREVIEW_TITLE_RX.test(query)) return false;
+  return PREVIEW_TITLE_RX.test(title);
+}
+
+export function isFullLengthSoundCloudTrack(track: SoundCloudTrackObject): boolean {
+  if (!track.media?.transcodings?.length) return false;
+  if (track.policy === 'BLOCK' || track.policy === 'SNIP') return false;
+  if (
+    typeof track.full_duration === 'number' &&
+    track.full_duration > 0 &&
+    typeof track.duration === 'number' &&
+    track.duration < track.full_duration * 0.85
+  ) {
+    return false;
+  }
+  const playable = track.media.transcodings.filter((t) => {
+    const mime = (t.format?.mime_type ?? '').toLowerCase();
+    return Boolean(t.url) && !t.snipped && !mime.includes('mpegurl');
+  });
+  return playable.length > 0;
+}
+
+export function scoreTrackCandidate(params: {
+  title: string;
+  durationSec: number | null;
+  query: string;
+  expectedDurationSec?: number | null;
+}): number {
+  const { title, durationSec, query, expectedDurationSec } = params;
+  const qLower = cleanSearchQuery(query).toLowerCase();
+  const tLower = title.toLowerCase();
+  let score = 0;
+
+  // Strongly penalize short previews/snippets/teasers/Shorts
+  if (isShortPreviewTitle(title, query)) {
+    score -= 200;
+  }
+
+  // Prefer full-length songs over clips under 90s
+  if (durationSec !== null) {
+    if (durationSec < 65) score -= 180;
+    else if (durationSec < 95) score -= 80;
+    else if (durationSec >= 120 && durationSec <= 600) score += 25;
+    else if (durationSec > 900) score -= 90; // Avoid 30–60 min DJ compilations / playlists
+  }
+
+  // When we already know the expected full song duration (e.g. from YouTube/Spotify), strongly prefer matching length.
+  if (expectedDurationSec && expectedDurationSec >= 90 && durationSec !== null) {
+    const diff = Math.abs(durationSec - expectedDurationSec);
+    if (diff <= 15) score += 90;
+    else if (diff <= 30) score += 55;
+    else if (diff <= 60) score += 20;
+    else if (durationSec < expectedDurationSec * 0.55) score -= 160;
+    else if (durationSec > expectedDurationSec * 2.2) score -= 100;
+  }
+
+  // Token overlap with cleaned search query
+  const qTokens = qLower.split(/[^a-z0-9]+/).filter((w) => w.length >= 2);
+  if (qTokens.length > 0) {
+    let matched = 0;
+    for (const tok of qTokens) {
+      if (tLower.includes(tok)) matched += 1;
+    }
+    score += Math.round((matched / qTokens.length) * 60);
+  }
+
+  // Prefer original track over cover/remix/slowed/speed-up unless user explicitly asked for it
+  if (!ALT_VERSION_RX.test(query) && ALT_VERSION_RX.test(title)) {
+    score -= 35;
+  }
+
+  return score;
 }
 
 async function getSoundCloudClientId(forceRefresh = false): Promise<string | null> {
@@ -404,21 +490,23 @@ async function pickSoundCloudStreamUrl(
   const transcodings = track.media?.transcodings ?? [];
   if (transcodings.length === 0) return null;
 
-  // Skip stub audio/mpegurl playlists (note: 'mpegurl'.includes('mpeg') is true!)
-  // Prefer progressive MP3 first, then HLS MP3 (not mpegurl), then HLS AAC/MP4.
+  // Skip stub audio/mpegurl playlists ('mpegurl'.includes('mpeg') is true!) AND snipped Go+ previews.
+  // Prefer progressive MP3 first, then HLS MP3, then highest-bitrate HLS AAC/MP4 (aac_160k before aac_96k).
   const validTranscodings = transcodings.filter((t) => {
     const mime = (t.format?.mime_type ?? '').toLowerCase();
-    return Boolean(t.url) && !mime.includes('mpegurl');
+    return Boolean(t.url) && !t.snipped && !mime.includes('mpegurl');
   });
   const ordered = [...validTranscodings].sort((a, b) => {
     const score = (t: SoundCloudTranscoding) => {
       const proto = t.format?.protocol ?? '';
       const mime = (t.format?.mime_type ?? '').toLowerCase();
+      const preset = (t.preset ?? '').toLowerCase();
       if (proto === 'progressive' && mime === 'audio/mpeg') return 0;
       if (proto === 'progressive') return 1;
       if (proto === 'hls' && mime === 'audio/mpeg') return 2;
-      if (proto === 'hls' && mime.includes('mp4')) return 3;
-      return 4;
+      if (proto === 'hls' && mime.includes('mp4') && preset.includes('160')) return 3;
+      if (proto === 'hls' && mime.includes('mp4')) return 4;
+      return 5;
     };
     return score(a) - score(b);
   });
@@ -470,7 +558,8 @@ async function resolveSoundCloudStreamByUrl(
 }
 
 async function searchSoundCloudStream(
-  query: string
+  query: string,
+  expectedDurationSec?: number | null
 ): Promise<{ streamUrl: string; track: SoundCloudTrackObject } | null> {
   const cleaned = cleanSearchQuery(query) || query.trim();
   if (!cleaned) return null;
@@ -480,7 +569,7 @@ async function searchSoundCloudStream(
 
   for (let attempt = 0; attempt < 2; attempt++) {
     try {
-      const apiUrl = `https://api-v2.soundcloud.com/search/tracks?q=${encodeURIComponent(cleaned)}&limit=8&client_id=${encodeURIComponent(clientId)}`;
+      const apiUrl = `https://api-v2.soundcloud.com/search/tracks?q=${encodeURIComponent(cleaned)}&limit=12&client_id=${encodeURIComponent(clientId)}`;
       const res = await fetch(apiUrl, { signal: AbortSignal.timeout(7000) });
       if ((res.status === 401 || res.status === 403) && attempt === 0) {
         clientId = await getSoundCloudClientId(true);
@@ -489,18 +578,29 @@ async function searchSoundCloudStream(
       }
       if (!res.ok) return null;
       const data = (await res.json()) as { collection?: SoundCloudTrackObject[] };
-      const candidates = (data.collection ?? []).filter(
-        (t) =>
-          t.media?.transcodings &&
-          t.media.transcodings.length > 0 &&
-          t.policy !== 'BLOCK' &&
-          t.policy !== 'SNIP'
-      );
-      // Prefer tracks >= 60s so we don't accidentally pick a tiny 30s preview clip
-      const fullCandidates = candidates.filter((t) => (t.duration ?? 0) >= 60_000);
-      const list = fullCandidates.length > 0 ? fullCandidates : candidates;
+      const candidates = (data.collection ?? []).filter(isFullLengthSoundCloudTrack);
+      // Strongly prefer full-length tracks (>= 90s) over short clips/previews
+      const fullCandidates = candidates.filter((t) => (t.duration ?? 0) >= 90_000);
+      const min60Candidates = candidates.filter((t) => (t.duration ?? 0) >= 60_000);
+      const pool = fullCandidates.length > 0 ? fullCandidates : min60Candidates.length > 0 ? min60Candidates : candidates;
 
-      for (const candidate of list.slice(0, 4)) {
+      const ranked = [...pool].sort((a, b) => {
+        const sa = scoreTrackCandidate({
+          title: a.title ?? '',
+          durationSec: typeof a.duration === 'number' && a.duration > 0 ? Math.round(a.duration / 1000) : null,
+          query: cleaned,
+          expectedDurationSec,
+        });
+        const sb = scoreTrackCandidate({
+          title: b.title ?? '',
+          durationSec: typeof b.duration === 'number' && b.duration > 0 ? Math.round(b.duration / 1000) : null,
+          query: cleaned,
+          expectedDurationSec,
+        });
+        return sb - sa;
+      });
+
+      for (const candidate of ranked.slice(0, 5)) {
         const streamUrl = await pickSoundCloudStreamUrl(candidate, clientId);
         if (streamUrl) {
           return { streamUrl, track: candidate };
@@ -515,13 +615,14 @@ async function searchSoundCloudStream(
 }
 
 async function searchAudiusStream(
-  query: string
+  query: string,
+  expectedDurationSec?: number | null
 ): Promise<{ streamUrl: string; title: string; artist: string; durationSec: number | null; thumb: string | null } | null> {
   const cleaned = cleanSearchQuery(query) || query.trim();
   if (!cleaned) return null;
 
   try {
-    const apiUrl = `https://discoveryprovider.audius.co/v1/tracks/search?query=${encodeURIComponent(cleaned)}&app_name=ViennaBot`;
+    const apiUrl = `https://discoveryprovider.audius.co/v1/tracks/search?query=${encodeURIComponent(cleaned)}&limit=10&app_name=ViennaBot`;
     const res = await fetch(apiUrl, { signal: AbortSignal.timeout(6000) });
     if (!res.ok) return null;
     const json = (await res.json()) as {
@@ -533,16 +634,35 @@ async function searchAudiusStream(
         artwork?: { '480x480'?: string };
       }>;
     };
-    const first = json.data?.find((t) => t.id && t.title);
-    if (!first?.id || !first.title) return null;
-    const streamUrl = `https://discoveryprovider.audius.co/v1/tracks/${encodeURIComponent(first.id)}/stream?app_name=ViennaBot`;
+    const items = (json.data ?? []).filter((t) => Boolean(t.id && t.title));
+    if (items.length === 0) return null;
+    const fullItems = items.filter((t) => typeof t.duration !== 'number' || t.duration >= 90);
+    const pool = fullItems.length > 0 ? fullItems : items;
+    const ranked = [...pool].sort((a, b) => {
+      const sa = scoreTrackCandidate({
+        title: a.title ?? '',
+        durationSec: typeof a.duration === 'number' ? a.duration : null,
+        query: cleaned,
+        expectedDurationSec,
+      });
+      const sb = scoreTrackCandidate({
+        title: b.title ?? '',
+        durationSec: typeof b.duration === 'number' ? b.duration : null,
+        query: cleaned,
+        expectedDurationSec,
+      });
+      return sb - sa;
+    });
+    const best = ranked[0];
+    if (!best?.id || !best.title) return null;
+    const streamUrl = `https://discoveryprovider.audius.co/v1/tracks/${encodeURIComponent(best.id)}/stream?app_name=ViennaBot`;
     if (!isSafeHttpsUrl(streamUrl)) return null;
-    const thumb = first.artwork?.['480x480'] && isSafeHttpsUrl(first.artwork['480x480']) ? first.artwork['480x480'] : null;
+    const thumb = best.artwork?.['480x480'] && isSafeHttpsUrl(best.artwork['480x480']) ? best.artwork['480x480'] : null;
     return {
       streamUrl,
-      title: first.title,
-      artist: first.user?.name || 'Audius',
-      durationSec: typeof first.duration === 'number' ? first.duration : null,
+      title: best.title,
+      artist: best.user?.name || 'Audius',
+      durationSec: typeof best.duration === 'number' ? best.duration : null,
       thumb,
     };
   } catch {
@@ -846,10 +966,11 @@ async function searchSoundCloudCandidates(query: string, limit = 10): Promise<In
     const data = (await res.json()) as { collection?: SoundCloudTrackObject[] };
     const out: InternalTrack[] = [];
     for (const sc of data.collection ?? []) {
-      if (!sc.title || !sc.media?.transcodings?.length || sc.policy === 'BLOCK' || sc.policy === 'SNIP') {
+      if (!sc.title || !isFullLengthSoundCloudTrack(sc)) {
         continue;
       }
-      if ((sc.duration ?? 0) < 60_000) continue;
+      if ((sc.duration ?? 0) < 90_000) continue;
+      if (isShortPreviewTitle(sc.title, cleaned)) continue;
       const durSec = typeof sc.duration === 'number' && sc.duration > 0 ? Math.round(sc.duration / 1000) : null;
       const thumb = sc.artwork_url && isSafeHttpsUrl(sc.artwork_url) ? sc.artwork_url : null;
       const title = sc.title.trim().slice(0, 180);
@@ -1038,12 +1159,25 @@ export async function resolveMusicTracks(
     return [await resolveSingleYouTubeVideo(detected.url, requestedBy)];
   }
 
-  // Plain text search: prefer YouTube metadata for great thumbnails/titles, with SoundCloud fallback
-  const found = await YouTube.searchOne(detected.query).catch(() => null);
-  const mapped = found ? mapYouTubeVideoToTrack(found, requestedBy) : null;
-  if (mapped) {
-    mapped.audioLookupQuery = detected.query;
-    return [mapped];
+  // Plain text search: pick the best full-length YouTube match (skip Shorts/previews), with SoundCloud fallback
+  const ytResults = await YouTube.search(detected.query, { limit: 8, type: 'video' }).catch(() => []);
+  const mappedCandidates = ytResults
+    .map((v) => mapYouTubeVideoToTrack(v, requestedBy))
+    .filter((t): t is InternalTrack => t !== null);
+  const fullYt = mappedCandidates.filter(
+    (t) =>
+      !isShortPreviewTitle(t.title, detected.query) &&
+      (t.durationSec === null || (t.durationSec >= 90 && t.durationSec <= 900))
+  );
+  const ytPool = fullYt.length > 0 ? fullYt : mappedCandidates;
+  ytPool.sort(
+    (a, b) =>
+      scoreTrackCandidate({ title: b.title, durationSec: b.durationSec, query: detected.query }) -
+      scoreTrackCandidate({ title: a.title, durationSec: a.durationSec, query: detected.query })
+  );
+  if (ytPool[0]) {
+    ytPool[0].audioLookupQuery = detected.query;
+    return [ytPool[0]];
   }
 
   const scFound = await searchSoundCloudStream(detected.query);
@@ -1158,9 +1292,9 @@ export function buildFfmpegOpusArgs(
   }
 
   const isHls = /\.m3u8(\?.*)?$/i.test(input.url) || /\/playlist\.m3u8/i.test(input.url);
-  // FFmpeg 4.4's HLS demuxer drops segments if -reconnect_streamed is enabled; only use reconnect for direct HTTP files.
+  // FFmpeg 4.4's HLS demuxer drops segments if -reconnect_streamed is enabled; disable persistent keep-alive sockets so proxies cannot drop mid-song.
   const netArgs = isHls
-    ? ['-rw_timeout', '15000000', '-http_seekable', '0']
+    ? ['-http_persistent', '0', '-rw_timeout', '15000000', '-http_seekable', '0']
     : [
         '-reconnect',
         '1',
@@ -1210,7 +1344,7 @@ async function spawnVerifiedOpusResource(
     stdio: ['pipe', 'pipe', 'pipe'],
   });
 
-  const passthrough = new PassThrough();
+  const passthrough = new PassThrough({ highWaterMark: AUDIO_PASSTHROUGH_HIGH_WATER_MARK });
   let stderrTail = '';
   let exited = false;
   let sourceFailed: string | null = null;
@@ -1370,11 +1504,23 @@ async function resolvePlayableResource(
     }
   }
 
-  // 3. Try YouTube stream when we have a YouTube URL or search query
+  // 3. Try YouTube stream when not currently in a 403/bot-check cooldown window
   const lookupQuery = track.audioLookupQuery || `${track.artist} ${track.title}`.trim();
   const attemptYouTube = async (ytUrl: string): Promise<AudioResource> => {
+    if (Date.now() < youtubeAudioBlockedUntil) {
+      throw new Error('YouTube audio sedang dibatasi sementara (mode cadangan aktif).');
+    }
     const ytdl = getYtdl();
-    const info = await ytdl.getInfo(ytUrl);
+    let timer: NodeJS.Timeout | null = null;
+    const info = await Promise.race([
+      ytdl.getInfo(ytUrl),
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(new Error('YouTube info timeout')), YOUTUBE_INFO_TIMEOUT_MS);
+        timer.unref?.();
+      }),
+    ]).finally(() => {
+      if (timer) clearTimeout(timer);
+    });
     if (!stillCurrent()) throw new Error('Pemutaran dibatalkan.');
     const audioStream = ytdl.download(info, {
       quality: Quality.HighestAudio,
@@ -1383,47 +1529,79 @@ async function resolvePlayableResource(
     return spawnVerifiedOpusResource(session, { kind: 'pipe', stream: audioStream }, generation);
   };
 
+  const maybeTripYouTubeCooldown = (reason: string) => {
+    if (/403|not a bot|sign in|timeout|visionos|forbidden/i.test(reason)) {
+      youtubeAudioBlockedUntil = Date.now() + YOUTUBE_AUDIO_COOLDOWN_MS;
+    }
+  };
+
   let ytFailureReason = '';
-  if (track.source === 'youtube') {
+  if (track.source === 'youtube' && Date.now() >= youtubeAudioBlockedUntil) {
     try {
       const resource = await attemptYouTube(track.url);
       return { resource, engineLabel: 'YouTube' };
     } catch (err) {
       ytFailureReason = err instanceof Error ? err.message : String(err);
+      maybeTripYouTubeCooldown(ytFailureReason);
     }
-  } else if (lookupQuery) {
+  } else if (lookupQuery && Date.now() >= youtubeAudioBlockedUntil) {
     try {
-      const found = await YouTube.searchOne(lookupQuery);
+      const foundList = await YouTube.search(lookupQuery, { limit: 5, type: 'video' }).catch(() => []);
       if (!stillCurrent()) throw new Error('Pemutaran dibatalkan.');
+      const mapped = foundList
+        .map((v) => mapYouTubeVideoToTrack(v, track.requestedBy))
+        .filter((t): t is InternalTrack => t !== null)
+        .filter((t) => !isShortPreviewTitle(t.title, lookupQuery));
+      mapped.sort(
+        (a, b) =>
+          scoreTrackCandidate({
+            title: b.title,
+            durationSec: b.durationSec,
+            query: lookupQuery,
+            expectedDurationSec: track.durationSec,
+          }) -
+          scoreTrackCandidate({
+            title: a.title,
+            durationSec: a.durationSec,
+            query: lookupQuery,
+            expectedDurationSec: track.durationSec,
+          })
+      );
+      const found = mapped[0];
       if (found?.url) {
-        if (!track.thumbnailUrl && found.thumbnail?.url && isSafeHttpsUrl(found.thumbnail.url)) {
-          track.thumbnailUrl = found.thumbnail.url;
+        if (!track.thumbnailUrl && found.thumbnailUrl && isSafeHttpsUrl(found.thumbnailUrl)) {
+          track.thumbnailUrl = found.thumbnailUrl;
         }
-        if (!track.durationSec && found.duration > 0) {
-          track.durationSec = Math.round(found.duration / 1000);
-          track.durationFormatted = found.durationFormatted || formatSeconds(track.durationSec);
+        if (!track.durationSec && found.durationSec) {
+          track.durationSec = found.durationSec;
+          track.durationFormatted = found.durationFormatted || formatSeconds(found.durationSec);
         }
         const resource = await attemptYouTube(found.url);
         return { resource, engineLabel: 'YouTube' };
       }
     } catch (err) {
       ytFailureReason = err instanceof Error ? err.message : String(err);
+      maybeTripYouTubeCooldown(ytFailureReason);
     }
   }
 
   if (!stillCurrent()) throw new Error('Pemutaran dibatalkan.');
 
-  // 4. Fallback #1: SoundCloud full-track HLS/MP3 (never blocked by YouTube bot-check!)
+  // 4. Fallback #1: SoundCloud full-track HLS/MP3 matched to expected full duration (never blocked by YouTube 403!)
   if (lookupQuery) {
-    const scFallback = await searchSoundCloudStream(lookupQuery);
+    const scFallback = await searchSoundCloudStream(lookupQuery, track.durationSec);
     if (!stillCurrent()) throw new Error('Pemutaran dibatalkan.');
     if (scFallback?.streamUrl) {
+      const scDurSec =
+        typeof scFallback.track.duration === 'number' && scFallback.track.duration > 0
+          ? Math.round(scFallback.track.duration / 1000)
+          : null;
       if (!track.thumbnailUrl && scFallback.track.artwork_url && isSafeHttpsUrl(scFallback.track.artwork_url)) {
         track.thumbnailUrl = scFallback.track.artwork_url;
       }
-      if (!track.durationSec && typeof scFallback.track.duration === 'number' && scFallback.track.duration > 0) {
-        track.durationSec = Math.round(scFallback.track.duration / 1000);
-        track.durationFormatted = formatSeconds(track.durationSec);
+      if (!track.durationSec && scDurSec) {
+        track.durationSec = scDurSec;
+        track.durationFormatted = formatSeconds(scDurSec);
       }
       try {
         return {
@@ -1438,9 +1616,9 @@ async function resolvePlayableResource(
 
   if (!stillCurrent()) throw new Error('Pemutaran dibatalkan.');
 
-  // 5. Fallback #2: Audius open streaming API
+  // 5. Fallback #2: Audius open streaming API (full-track ranked)
   if (lookupQuery) {
-    const audiusFallback = await searchAudiusStream(lookupQuery);
+    const audiusFallback = await searchAudiusStream(lookupQuery, track.durationSec);
     if (!stillCurrent()) throw new Error('Pemutaran dibatalkan.');
     if (audiusFallback?.streamUrl) {
       if (!track.thumbnailUrl && audiusFallback.thumb) {

@@ -118,8 +118,12 @@ const pendingProofUploads = new Map<string, { invoiceId: string; guildId: string
 const inviteCache = new Map<string, Map<string, number>>();
 const spamWindow = new Map<string, number[]>();
 const processedMessageIds = new Map<string, number>();
+const processedInteractionIds = new Map<string, number>();
 const processedMemberAddKeys = new Map<string, number>();
 const memberAddInFlightKeys = new Set<string>();
+const ticketCreateInFlight = new Set<string>();
+const qrisSendInFlight = new Map<string, Promise<QrisInvoice>>();
+const recentQrisSentAt = new Map<string, { invoiceId: string; sentAt: number }>();
 const inviteProcessingLocks = new Map<string, Promise<void>>();
 
 const DAY_MS = 24 * 60 * 60 * 1000;
@@ -808,26 +812,93 @@ function buildPurchaseWelcomeCard(params: {
   });
 }
 
-async function buildQrisCardMessagePayload(params: {
+export function resolveInvoiceQrisConfig(params: {
+  guildId: string;
+  gData: GuildViennaData;
+  invoice: QrisInvoice;
+  activeTicket?: ActiveTicket | null;
+}): {
+  url: string;
+  source: 'seller' | 'seller_missing' | 'store';
+  product: ManualProduct | null;
+  cachePrefix: string;
+  mediaDescription: string;
+  missingMessage: string;
+} {
+  const { guildId, gData, invoice, activeTicket } = params;
+  const codeFromProduct = invoice.product.match(/\[([A-Za-z0-9_-]{2,24})\]\s*$/)?.[1] ?? '';
+  const targetProductId = invoice.productId || activeTicket?.productId || '';
+  const targetProductCode = (invoice.productCode || activeTicket?.productCode || codeFromProduct).toUpperCase();
+
+  const matchedProduct =
+    (targetProductId ? gData.products.find((p) => p.id === targetProductId) : undefined) ??
+    (targetProductCode
+      ? gData.products.find((p) => p.code.toUpperCase() === targetProductCode)
+      : undefined) ??
+    null;
+
+  if (matchedProduct) {
+    const sellerUrl = (matchedProduct.sellerQrisUrl ?? '').trim();
+    if (sellerUrl) {
+      return {
+        url: sellerUrl,
+        source: 'seller',
+        product: matchedProduct,
+        cachePrefix: `qris-seller-${guildId}-${matchedProduct.id}`,
+        mediaDescription: 'QRIS pembayaran penanggung jawab produk',
+        missingMessage: '',
+      };
+    }
+    return {
+      url: '',
+      source: 'seller_missing',
+      product: matchedProduct,
+      cachePrefix: `qris-seller-${guildId}-${matchedProduct.id}`,
+      mediaDescription: 'QRIS pembayaran penanggung jawab produk',
+      missingMessage:
+        '⚠️ *QRIS penanggung jawab untuk produk ini belum diunggah. Minta penanggung jawab mengunggah QRIS sendiri di dashboard produk (bukan QRIS umum server Discord).*',
+    };
+  }
+
+  const storeQrisUrl = (process.env.QRIS_IMAGE_URL ?? '').trim() || gData.qrisImageUrl;
+  return {
+    url: storeQrisUrl,
+    source: 'store',
+    product: null,
+    cachePrefix: `qris-${guildId}`,
+    mediaDescription: 'QRIS pembayaran resmi toko',
+    missingMessage:
+      '⚠️ *Gambar QRIS belum diatur atau gagal dimuat. Admin dapat mengatur URL QRIS di dashboard.*',
+  };
+}
+
+export async function buildQrisCardMessagePayload(params: {
   guild: Guild;
   gData: GuildViennaData;
   invoice: QrisInvoice;
+  activeTicket?: ActiveTicket | null;
 }): Promise<{
   card: ContainerBuilder;
   files: AttachmentBuilder[];
   hasImage: boolean;
+  qrisSource: 'seller' | 'seller_missing' | 'store';
 }> {
-  const { guild, gData, invoice } = params;
-  const qrisUrl = (process.env.QRIS_IMAGE_URL ?? '').trim() || gData.qrisImageUrl;
+  const { guild, gData, invoice, activeTicket } = params;
+  const qrisConfig = resolveInvoiceQrisConfig({
+    guildId: guild.id,
+    gData,
+    invoice,
+    activeTicket,
+  });
   const files: AttachmentBuilder[] = [];
   let qrisAttachmentUrl: string | null = null;
-  if (qrisUrl) {
-    const att = await fetchCachedImageAttachment(qrisUrl, `qris-${guild.id}`, 'qris-code');
+  if (qrisConfig.url) {
+    const att = await fetchCachedImageAttachment(qrisConfig.url, qrisConfig.cachePrefix, 'qris-code');
     if (att) {
       files.push(att);
       qrisAttachmentUrl = `attachment://${att.name}`;
-    } else if (isAllowedDiscordCdnUrl(qrisUrl)) {
-      qrisAttachmentUrl = qrisUrl;
+    } else if (isAllowedDiscordCdnUrl(qrisConfig.url)) {
+      qrisAttachmentUrl = qrisConfig.url;
     }
   }
 
@@ -837,6 +908,11 @@ async function buildQrisCardMessagePayload(params: {
       .setLabel('Submit Payment Proof')
       .setEmoji('📤')
       .setStyle(ButtonStyle.Primary)
+  );
+
+  const sellerLabel = formatSellerMentionOrName(
+    invoice.sellerName || qrisConfig.product?.sellerName,
+    invoice.sellerUserId || qrisConfig.product?.sellerUserId
   );
 
   const card = new ContainerBuilder()
@@ -849,12 +925,20 @@ async function buildQrisCardMessagePayload(params: {
       new TextDisplayBuilder().setContent(
         [
           `**Barang:** ${invoice.product}`,
+          ...(sellerLabel ? [`**Penanggung Jawab:** ${sellerLabel}`] : []),
           `**Ticket:**\n\`\`\`ansi\n\u001b[33m${invoice.ticketCode}\u001b[0m\n\`\`\``,
           `**Harga:** ${invoice.amount > 0 ? formatRupiah(invoice.amount) : 'Sesuai Order'}`,
           '**Status:** Pending',
           `**Referensi:** \`${invoice.id}\``,
+          ...(qrisConfig.source === 'seller' && qrisAttachmentUrl
+            ? ['**Tujuan QRIS:** QRIS Penanggung Jawab Produk']
+            : []),
           !qrisAttachmentUrl
-            ? '\n⚠️ *Gambar QRIS belum diatur atau gagal dimuat. Admin dapat mengatur URL QRIS di dashboard.*'
+            ? `\n${
+                qrisConfig.source === 'seller'
+                  ? '⚠️ *QRIS penanggung jawab gagal dimuat. Minta penanggung jawab unggah ulang di dashboard produk.*'
+                  : qrisConfig.missingMessage
+              }`
             : '',
         ]
           .filter(Boolean)
@@ -865,14 +949,20 @@ async function buildQrisCardMessagePayload(params: {
     card.addMediaGalleryComponents(
       new MediaGalleryBuilder().addItems({
         media: { url: qrisAttachmentUrl },
-        description: 'QRIS pembayaran resmi toko',
+        description: qrisConfig.mediaDescription,
       })
     );
   }
   card.addActionRowComponents(row);
-  card.addTextDisplayComponents(new TextDisplayBuilder().setContent('-# Vienna Store • Secure QRIS Payment'));
+  card.addTextDisplayComponents(
+    new TextDisplayBuilder().setContent(
+      qrisConfig.source === 'seller' || qrisConfig.source === 'seller_missing'
+        ? '-# Vienna Store • QRIS Penanggung Jawab Produk'
+        : '-# Vienna Store • Secure QRIS Payment'
+    )
+  );
 
-  return { card, files, hasImage: Boolean(qrisAttachmentUrl) };
+  return { card, files, hasImage: Boolean(qrisAttachmentUrl), qrisSource: qrisConfig.source };
 }
 
 async function sendOrCreateQrisForChannel(params: {
@@ -883,52 +973,103 @@ async function sendOrCreateQrisForChannel(params: {
   userId: string;
   preferredInvoiceId?: string;
   ctx: RuntimeContext;
-}): Promise<QrisInvoice> {
+}): Promise<{ invoice: QrisInvoice; deduplicated: boolean }> {
   const { guild, store, gData, channel, userId, preferredInvoiceId, ctx } = params;
   const activeTicket = gData.activeTickets.find((t) => t.channelId === channel.id);
+
+  // Prevent duplicate QRIS cards from rapid double-clicks or simultaneous button + chat triggers.
+  const existingInFlight = qrisSendInFlight.get(channel.id);
+  if (existingInFlight) {
+    const invoice = await existingInFlight;
+    return { invoice, deduplicated: true };
+  }
 
   let inv =
     (preferredInvoiceId ? gData.invoices.find((i) => i.id === preferredInvoiceId) : undefined) ??
     gData.invoices.find((i) => i.channelId === channel.id && i.status === 'unpaid') ??
     gData.invoices.find((i) => i.buyerId === userId && i.status === 'unpaid');
 
-  if (!inv) {
-    const ticketCode = activeTicket?.code ?? generateTicketCode(gData.usedTicketCodes);
-    if (!gData.usedTicketCodes.includes(ticketCode)) {
-      gData.usedTicketCodes.push(ticketCode);
+  if (inv) {
+    const lastSent = recentQrisSentAt.get(channel.id);
+    if (lastSent && lastSent.invoiceId === inv.id && Date.now() - lastSent.sentAt < 5000) {
+      return { invoice: inv, deduplicated: true };
     }
-    inv = {
-      id: crypto.randomUUID().slice(0, 8),
-      ticketCode,
-      channelId: channel.id,
-      invoiceMessageId: '',
-      reviewMessageId: null,
-      buyerId: activeTicket?.userId ?? userId,
-      submittedById: null,
-      product: `Order Tiket #${ticketCode}`,
-      amount: 0,
-      proofUrl: null,
-      sellerName: activeTicket?.sellerName,
-      sellerUserId: activeTicket?.sellerUserId,
-      status: 'unpaid',
-      createdAt: Date.now(),
-      updatedAt: Date.now(),
-    };
-    gData.invoices.unshift(inv);
   }
 
-  const { card, files } = await buildQrisCardMessagePayload({ guild, gData, invoice: inv });
-  const sent = await channel.send({
-    components: [card],
-    files,
-    flags: MessageFlags.IsComponentsV2,
-    allowedMentions: { parse: [] },
-  });
-  inv.invoiceMessageId = sent.id;
-  inv.updatedAt = Date.now();
-  saveStore(store);
-  ctx.pushLog('payment', `QRIS otomatis dikirim (#${inv.ticketCode})`, `${inv.product} · ${formatRupiah(inv.amount)}`);
-  return inv;
+  const run = async (): Promise<QrisInvoice> => {
+    if (!inv) {
+      const ticketCode = activeTicket?.code ?? generateTicketCode(gData.usedTicketCodes);
+      if (!gData.usedTicketCodes.includes(ticketCode)) {
+        gData.usedTicketCodes.push(ticketCode);
+      }
+      inv = {
+        id: crypto.randomUUID().slice(0, 8),
+        ticketCode,
+        channelId: channel.id,
+        invoiceMessageId: '',
+        reviewMessageId: null,
+        buyerId: activeTicket?.userId ?? userId,
+        submittedById: null,
+        product: `Order Tiket #${ticketCode}`,
+        amount: 0,
+        proofUrl: null,
+        ...(activeTicket?.productId ? { productId: activeTicket.productId } : {}),
+        ...(activeTicket?.productCode ? { productCode: activeTicket.productCode } : {}),
+        sellerName: activeTicket?.sellerName,
+        sellerUserId: activeTicket?.sellerUserId,
+        status: 'unpaid',
+        createdAt: Date.now(),
+        updatedAt: Date.now(),
+      };
+      gData.invoices.unshift(inv);
+    }
+
+    const { card, files, qrisSource } = await buildQrisCardMessagePayload({
+      guild,
+      gData,
+      invoice: inv,
+      activeTicket,
+    });
+    const sent = await channel.send({
+      components: [card],
+      files,
+      flags: MessageFlags.IsComponentsV2,
+      allowedMentions: { parse: [] },
+    });
+    inv.invoiceMessageId = sent.id;
+    inv.updatedAt = Date.now();
+    recentQrisSentAt.set(channel.id, { invoiceId: inv.id, sentAt: Date.now() });
+    if (recentQrisSentAt.size > 500) {
+      const cutoff = Date.now() - 60_000;
+      for (const [chKey, entry] of recentQrisSentAt.entries()) {
+        if (entry.sentAt < cutoff) recentQrisSentAt.delete(chKey);
+      }
+    }
+    saveStore(store);
+    const sourceLabel =
+      qrisSource === 'seller'
+        ? ' (QRIS PJ)'
+        : qrisSource === 'seller_missing'
+          ? ' (QRIS PJ belum diunggah)'
+          : '';
+    ctx.pushLog(
+      'payment',
+      `QRIS otomatis dikirim (#${inv.ticketCode})${sourceLabel}`,
+      `${inv.product} · ${formatRupiah(inv.amount)}`
+    );
+    return inv;
+  };
+
+  const promise = run();
+  qrisSendInFlight.set(channel.id, promise);
+  try {
+    const invoice = await promise;
+    return { invoice, deduplicated: false };
+  } finally {
+    if (qrisSendInFlight.get(channel.id) === promise) {
+      qrisSendInFlight.delete(channel.id);
+    }
+  }
 }
 
 export function buildVerifyContainer({
@@ -1640,8 +1781,18 @@ export async function handleMessageCreate(
       );
       if (openInv && (openInv.amount === 0 || openInv.product.startsWith('Order Tiket #'))) {
         openInv.product = `${matchedProd.name} [${matchedProd.code}]`;
+        openInv.productId = matchedProd.id;
+        openInv.productCode = matchedProd.code;
         openInv.amount = matchedProd.price;
+        if (matchedProd.sellerName) openInv.sellerName = matchedProd.sellerName;
+        if (matchedProd.sellerUserId) openInv.sellerUserId = matchedProd.sellerUserId;
         openInv.updatedAt = Date.now();
+        if (activeTicketInChannel) {
+          activeTicketInChannel.productId = matchedProd.id;
+          activeTicketInChannel.productCode = matchedProd.code;
+          if (matchedProd.sellerName) activeTicketInChannel.sellerName = matchedProd.sellerName;
+          if (matchedProd.sellerUserId) activeTicketInChannel.sellerUserId = matchedProd.sellerUserId;
+        }
         saveStore(store);
 
         const qrisRow = new ActionRowBuilder<ButtonBuilder>().addComponents(
@@ -1986,6 +2137,9 @@ export async function handleInteractionCreate(
   interaction: Interaction,
   ctx: RuntimeContext
 ): Promise<void> {
+  if (interaction.id && !markProcessedOnce(processedInteractionIds, interaction.id, 60_000)) {
+    return;
+  }
   try {
     if (interaction.isChatInputCommand()) {
       await handleSlashCommand(client, interaction, ctx);
@@ -3325,6 +3479,18 @@ export async function handleButton(
 
   const ticketType = parseTicketButtonType(interaction.customId);
   if (ticketType) {
+    const ticketLockKey = `${guild.id}:${interaction.user.id}:${ticketType}`;
+    if (ticketCreateInFlight.has(ticketLockKey)) {
+      await interaction
+        .reply({
+          content: 'Tiket Anda sedang dibuat, mohon tunggu sebentar...',
+          flags: MessageFlags.Ephemeral,
+        })
+        .catch(() => undefined);
+      return;
+    }
+    ticketCreateInFlight.add(ticketLockKey);
+    try {
     const deferred = await deferEphemeralSafe(interaction);
     const type: TicketType = ticketType;
 
@@ -3483,6 +3649,7 @@ export async function handleButton(
         product: invoiceLabel,
         amount: productPrice,
         proofUrl: null,
+        ...(selectedProd ? { productId: selectedProd.id, productCode: selectedProd.code } : {}),
         ...(resolvedSeller.displayName ? { sellerName: resolvedSeller.displayName } : {}),
         ...(resolvedSeller.userId ? { sellerUserId: resolvedSeller.userId } : {}),
         status: 'unpaid',
@@ -3576,6 +3743,9 @@ export async function handleButton(
         .catch(() => undefined);
     }
     return;
+    } finally {
+      ticketCreateInFlight.delete(ticketLockKey);
+    }
   }
 
   if (interaction.customId.startsWith('vienna_ticket_qris:')) {
@@ -3593,7 +3763,7 @@ export async function handleButton(
       return;
     }
     const deferred = await deferEphemeralSafe(interaction);
-    const sentInv = await sendOrCreateQrisForChannel({
+    const { invoice: sentInv, deduplicated } = await sendOrCreateQrisForChannel({
       guild,
       store,
       gData,
@@ -3605,7 +3775,9 @@ export async function handleButton(
     await replyOrEditSafe(
       interaction,
       {
-        content: `Kode pembayaran **QRIS** untuk **#${sentInv.ticketCode}** (${sentInv.product}) telah dikirim di channel ini.`,
+        content: deduplicated
+          ? `Kode pembayaran **QRIS** untuk **#${sentInv.ticketCode}** baru saja dikirim di channel ini.`
+          : `Kode pembayaran **QRIS** untuk **#${sentInv.ticketCode}** (${sentInv.product}) telah dikirim di channel ini.`,
         flags: MessageFlags.Ephemeral,
       },
       deferred
@@ -4139,52 +4311,48 @@ export async function handleModalSubmit(
     if (!activeTicket) gData.usedTicketCodes.push(ticketCode);
 
     const invoiceId = crypto.randomUUID().slice(0, 8);
-    const qrisUrl = (process.env.QRIS_IMAGE_URL ?? '').trim() || gData.qrisImageUrl;
-    const files: AttachmentBuilder[] = [];
-    let qrisAttachmentUrl: string | null = null;
-    if (qrisUrl) {
-      const att = await fetchCachedImageAttachment(qrisUrl, `qris-${guild.id}`, 'qris-code');
-      if (att) {
-        files.push(att);
-        qrisAttachmentUrl = `attachment://${att.name}`;
-      }
-    }
-
-    const row = new ActionRowBuilder<ButtonBuilder>().addComponents(
-      new ButtonBuilder()
-        .setCustomId(`vienna_qris_submit:${invoiceId}`)
-        .setLabel('Submit Payment Proof')
-        .setEmoji('📤')
-        .setStyle(ButtonStyle.Primary)
+    const existingPlaceholder = gData.invoices.find(
+      (i) =>
+        i.channelId === interaction.channelId &&
+        i.status === 'unpaid' &&
+        (i.amount === 0 || i.product.startsWith('Order Tiket #'))
     );
+    const draftInv: QrisInvoice = existingPlaceholder
+      ? {
+          ...existingPlaceholder,
+          id: invoiceId,
+          product: resProduct.text,
+          amount,
+          ...(activeTicket?.productId && !existingPlaceholder.productId ? { productId: activeTicket.productId } : {}),
+          ...(activeTicket?.productCode && !existingPlaceholder.productCode ? { productCode: activeTicket.productCode } : {}),
+          updatedAt: Date.now(),
+        }
+      : {
+          id: invoiceId,
+          ticketCode,
+          channelId: interaction.channelId!,
+          invoiceMessageId: '',
+          reviewMessageId: null,
+          buyerId: activeTicket?.type === 'purchase' ? activeTicket.userId : null,
+          submittedById: null,
+          product: resProduct.text,
+          amount,
+          proofUrl: null,
+          ...(activeTicket?.productId ? { productId: activeTicket.productId } : {}),
+          ...(activeTicket?.productCode ? { productCode: activeTicket.productCode } : {}),
+          ...(activeTicket?.sellerName ? { sellerName: activeTicket.sellerName } : {}),
+          ...(activeTicket?.sellerUserId ? { sellerUserId: activeTicket.sellerUserId } : {}),
+          status: 'unpaid',
+          createdAt: Date.now(),
+          updatedAt: Date.now(),
+        };
 
-    const card = new ContainerBuilder()
-      .setAccentColor(0x6f42c1)
-      .addTextDisplayComponents(new TextDisplayBuilder().setContent('## ୨୧ QRIS PAYMENT'))
-      .addSeparatorComponents(
-        new SeparatorBuilder().setDivider(true).setSpacing(SeparatorSpacingSize.Small)
-      )
-      .addTextDisplayComponents(
-        new TextDisplayBuilder().setContent(
-          [
-            `**Barang:** ${resProduct.text}`,
-            `**Ticket:**\n\`\`\`ansi\n\u001b[33m${ticketCode}\u001b[0m\n\`\`\``,
-            `**Harga:** ${formatRupiah(amount)}`,
-            '**Status:** Pending',
-            `**Referensi:** \`${invoiceId}\``,
-          ].join('\n')
-        )
-      );
-    if (qrisAttachmentUrl) {
-      card.addMediaGalleryComponents(
-        new MediaGalleryBuilder().addItems({
-          media: { url: qrisAttachmentUrl },
-          description: 'QRIS pembayaran BloomStore',
-        })
-      );
-    }
-    card.addActionRowComponents(row);
-    card.addTextDisplayComponents(new TextDisplayBuilder().setContent('-# BloomStore • Secure Payment'));
+    const { card, files } = await buildQrisCardMessagePayload({
+      guild,
+      gData,
+      invoice: draftInv,
+      activeTicket,
+    });
 
     const sent = await interaction.reply({
       components: [card],
@@ -4193,35 +4361,11 @@ export async function handleModalSubmit(
       allowedMentions: { parse: [] },
       fetchReply: true,
     });
-    const existingPlaceholder = gData.invoices.find(
-      (i) =>
-        i.channelId === interaction.channelId &&
-        i.status === 'unpaid' &&
-        (i.amount === 0 || i.product.startsWith('Order Tiket #'))
-    );
+    draftInv.invoiceMessageId = sent.id;
     if (existingPlaceholder) {
-      existingPlaceholder.id = invoiceId;
-      existingPlaceholder.invoiceMessageId = sent.id;
-      existingPlaceholder.product = resProduct.text;
-      existingPlaceholder.amount = amount;
-      existingPlaceholder.updatedAt = Date.now();
+      Object.assign(existingPlaceholder, draftInv);
     } else {
-      const inv: QrisInvoice = {
-        id: invoiceId,
-        ticketCode,
-        channelId: interaction.channelId!,
-        invoiceMessageId: sent.id,
-        reviewMessageId: null,
-        buyerId: activeTicket?.type === 'purchase' ? activeTicket.userId : null,
-        submittedById: null,
-        product: resProduct.text,
-        amount,
-        proofUrl: null,
-        status: 'unpaid',
-        createdAt: Date.now(),
-        updatedAt: Date.now(),
-      };
-      gData.invoices.unshift(inv);
+      gData.invoices.unshift(draftInv);
     }
     saveStore(store);
     ctx.pushLog('payment', `Invoice QRIS #${ticketCode} dibuat`, `${resProduct.text} · ${formatRupiah(amount)}`);
@@ -4473,6 +4617,8 @@ export async function handleStringSelect(
         product: `${prod.name} [${prod.code}]`,
         amount: prod.price,
         proofUrl: null,
+        productId: prod.id,
+        productCode: prod.code,
         sellerName: resolvedSeller.displayName || undefined,
         sellerUserId: resolvedSeller.userId || undefined,
         status: 'unpaid',
@@ -4482,6 +4628,8 @@ export async function handleStringSelect(
       gData.invoices.unshift(inv);
     } else {
       inv.product = `${prod.name} [${prod.code}]`;
+      inv.productId = prod.id;
+      inv.productCode = prod.code;
       inv.amount = prod.price;
       inv.sellerName = resolvedSeller.displayName || undefined;
       inv.sellerUserId = resolvedSeller.userId || undefined;

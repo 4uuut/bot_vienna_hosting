@@ -44,6 +44,7 @@ export function ViennaStoreTab({ status, guildData, onRefresh }: ViennaStoreTabP
     price: '',
     channelId: '',
     sellerName: '',
+    sellerQrisUrl: '',
     imageUrl: '',
     footer: 'Powered by Vienna • Support Server',
     description: '',
@@ -115,16 +116,19 @@ export function ViennaStoreTab({ status, guildData, onRefresh }: ViennaStoreTabP
       | 'ticketBannerUrl'
       | 'qrisImageUrl'
       | 'paymentLogImageUrl'
-      | 'productImageUrl',
+      | 'productImageUrl'
+      | 'sellerQrisUrl',
     e: ChangeEvent<HTMLInputElement>
   ) {
     const file = e.target.files?.[0];
     e.target.value = '';
     if (!file) return;
 
+    const isProductField = field === 'productImageUrl' || field === 'sellerQrisUrl';
+
     if (file.size > 6 * 1024 * 1024) {
       const msg = 'Ukuran file gambar maksimal 6 MB.';
-      if (field === 'productImageUrl') {
+      if (isProductField) {
         setProductFeedback({ type: 'err', text: msg });
       } else {
         setFeedback({ type: 'err', text: msg });
@@ -133,7 +137,7 @@ export function ViennaStoreTab({ status, guildData, onRefresh }: ViennaStoreTabP
     }
 
     setUploadingField(field);
-    if (field === 'productImageUrl') setProductFeedback(null);
+    if (isProductField) setProductFeedback(null);
     else setFeedback(null);
 
     try {
@@ -152,7 +156,7 @@ export function ViennaStoreTab({ status, guildData, onRefresh }: ViennaStoreTabP
       const data = await res.json();
       if (!res.ok) {
         const errText = data.error ?? 'Gagal mengunggah gambar.';
-        if (field === 'productImageUrl') {
+        if (isProductField) {
           setProductFeedback({ type: 'err', text: errText });
         } else {
           setFeedback({ type: 'err', text: errText });
@@ -163,6 +167,9 @@ export function ViennaStoreTab({ status, guildData, onRefresh }: ViennaStoreTabP
       if (field === 'productImageUrl') {
         setProductForm((prev) => ({ ...prev, imageUrl: data.url }));
         setProductFeedback({ type: 'ok', text: `Gambar produk berhasil diunggah (${file.name}).` });
+      } else if (field === 'sellerQrisUrl') {
+        setProductForm((prev) => ({ ...prev, sellerQrisUrl: data.url }));
+        setProductFeedback({ type: 'ok', text: `QRIS penanggung jawab berhasil diunggah (${file.name}). Jangan lupa klik Simpan/Perbarui.` });
       } else {
         setForm((prev) => ({ ...prev, [field]: data.url }));
         setFeedback({ type: 'ok', text: `Gambar berhasil diunggah & aktif permanen (${file.name}).` });
@@ -173,7 +180,7 @@ export function ViennaStoreTab({ status, guildData, onRefresh }: ViennaStoreTabP
       await onRefresh();
     } catch {
       const errText = 'Gagal mengunggah gambar ke server.';
-      if (field === 'productImageUrl') {
+      if (isProductField) {
         setProductFeedback({ type: 'err', text: errText });
       } else {
         setFeedback({ type: 'err', text: errText });
@@ -280,6 +287,7 @@ export function ViennaStoreTab({ status, guildData, onRefresh }: ViennaStoreTabP
       price: '',
       channelId: guildData?.orderChannelId ?? textChannels[0]?.id ?? '',
       sellerName: '',
+      sellerQrisUrl: '',
       imageUrl: '',
       footer: 'Powered by Vienna • Support Server',
       description: '',
@@ -295,6 +303,7 @@ export function ViennaStoreTab({ status, guildData, onRefresh }: ViennaStoreTabP
       price: String(p.price),
       channelId: p.channelId || guildData?.orderChannelId || '',
       sellerName: p.sellerName ?? '',
+      sellerQrisUrl: p.sellerQrisUrl ?? '',
       imageUrl: p.imageUrl ?? '',
       footer: p.footer || 'Powered by Vienna • Support Server',
       description: p.description,
@@ -648,6 +657,54 @@ export function ViennaStoreTab({ status, guildData, onRefresh }: ViennaStoreTabP
                   Saat pembeli membuka tiket produk ini, hanya pembeli dan penanggung jawab tersebut yang bisa membalas di tiket.
                 </p>
               </div>
+              <div className="sm:col-span-2 rounded-lg border border-slate-800 bg-slate-950/70 p-3.5">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <label className="block text-xs font-medium text-slate-200">
+                    QRIS Penanggung Jawab (Khusus Pembayaran Produk Ini)
+                  </label>
+                  <div className="flex items-center gap-3">
+                    {productForm.sellerQrisUrl.trim() && (
+                      <button
+                        type="button"
+                        onClick={() => setProductForm((prev) => ({ ...prev, sellerQrisUrl: '' }))}
+                        className="text-[11px] font-medium text-rose-400 hover:text-rose-300"
+                      >
+                        Hapus QRIS
+                      </button>
+                    )}
+                    <label className="inline-flex cursor-pointer items-center gap-1.5 rounded-md bg-indigo-600/90 px-2.5 py-1 text-[11px] font-semibold text-white transition-colors hover:bg-indigo-500">
+                      <ImagePlus className="h-3.5 w-3.5" />
+                      {uploadingField === 'sellerQrisUrl' ? 'Mengunggah...' : 'Upload QRIS'}
+                      <input
+                        type="file"
+                        accept="image/png,image/jpeg,image/webp,image/gif"
+                        className="hidden"
+                        disabled={uploadingField !== null}
+                        onChange={(e) => void handleAssetFileChange('sellerQrisUrl', e)}
+                      />
+                    </label>
+                  </div>
+                </div>
+                <div className="mt-2 flex items-center gap-3">
+                  {productForm.sellerQrisUrl.trim() && (
+                    <img
+                      src={productForm.sellerQrisUrl.trim()}
+                      alt="Preview QRIS penanggung jawab"
+                      className="h-14 w-14 shrink-0 rounded-md border border-slate-700 bg-white object-contain p-0.5"
+                    />
+                  )}
+                  <input
+                    type="text"
+                    value={productForm.sellerQrisUrl}
+                    onChange={(e) => setProductForm({ ...productForm, sellerQrisUrl: e.target.value })}
+                    placeholder="Upload gambar QRIS penjual atau tempel link HTTPS / Google Drive publik"
+                    className="w-full rounded-lg border border-slate-800 bg-slate-950 px-3 py-2 font-mono text-xs text-slate-100 placeholder:text-slate-600 focus:border-indigo-500 focus:outline-none"
+                  />
+                </div>
+                <p className="mt-1.5 text-[11px] text-slate-500">
+                  Saat pembeli menekan <span className="font-medium text-slate-300">Kirim QRIS</span> atau mengetik <span className="font-medium text-slate-300">qris</span> di tiket produk ini, bot mengirim QRIS milik penanggung jawab ini — bukan QRIS umum server Discord.
+                </p>
+              </div>
             </div>
 
             <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
@@ -807,16 +864,21 @@ export function ViennaStoreTab({ status, guildData, onRefresh }: ViennaStoreTabP
                       </td>
                       <td className="py-3 pr-4 font-medium text-slate-100">{prod.name}</td>
                       <td className="py-3 pr-4 text-xs">
-                        {prod.sellerName ? (
-                          <div className="flex flex-col">
-                            <span className="font-medium text-slate-200">{prod.sellerName}</span>
-                            <span className={prod.sellerUserId ? 'text-[10px] text-emerald-400' : 'text-[10px] text-amber-400'}>
-                              {prod.sellerUserId ? 'Terhubung' : 'Belum cocok member'}
-                            </span>
-                          </div>
-                        ) : (
-                          <span className="text-slate-500">Semua admin</span>
-                        )}
+                        <div className="flex flex-col gap-0.5">
+                          {prod.sellerName ? (
+                            <>
+                              <span className="font-medium text-slate-200">{prod.sellerName}</span>
+                              <span className={prod.sellerUserId ? 'text-[10px] text-emerald-400' : 'text-[10px] text-amber-400'}>
+                                {prod.sellerUserId ? 'Terhubung' : 'Belum cocok member'}
+                              </span>
+                            </>
+                          ) : (
+                            <span className="text-slate-500">Semua admin</span>
+                          )}
+                          <span className={prod.sellerQrisUrl ? 'text-[10px] text-indigo-300' : 'text-[10px] text-amber-400'}>
+                            {prod.sellerQrisUrl ? 'QRIS PJ terpasang' : 'Belum ada QRIS PJ'}
+                          </span>
+                        </div>
                       </td>
                       <td className="py-3 pr-4 font-mono tabular-nums text-slate-200">
                         {formatRupiah(prod.price)}

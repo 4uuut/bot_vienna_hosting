@@ -138,6 +138,8 @@ export interface QrisInvoice {
   product: string;
   amount: number;
   proofUrl: string | null;
+  productId?: string;
+  productCode?: string;
   sellerName?: string;
   sellerUserId?: string;
   status: 'unpaid' | 'pending' | 'paid' | 'denied';
@@ -156,6 +158,7 @@ export interface ManualProduct {
   footer: string;
   sellerName?: string;
   sellerUserId?: string;
+  sellerQrisUrl?: string;
   messageId: string | null;
   createdAt: number;
   updatedAt: number;
