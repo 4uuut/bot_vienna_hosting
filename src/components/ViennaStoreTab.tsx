@@ -43,6 +43,7 @@ export function ViennaStoreTab({ status, guildData, onRefresh }: ViennaStoreTabP
     code: '',
     price: '',
     channelId: '',
+    sellerName: '',
     imageUrl: '',
     footer: 'Powered by Vienna • Support Server',
     description: '',
@@ -278,6 +279,7 @@ export function ViennaStoreTab({ status, guildData, onRefresh }: ViennaStoreTabP
       code: '',
       price: '',
       channelId: guildData?.orderChannelId ?? textChannels[0]?.id ?? '',
+      sellerName: '',
       imageUrl: '',
       footer: 'Powered by Vienna • Support Server',
       description: '',
@@ -292,6 +294,7 @@ export function ViennaStoreTab({ status, guildData, onRefresh }: ViennaStoreTabP
       code: p.code,
       price: String(p.price),
       channelId: p.channelId || guildData?.orderChannelId || '',
+      sellerName: p.sellerName ?? '',
       imageUrl: p.imageUrl ?? '',
       footer: p.footer || 'Powered by Vienna • Support Server',
       description: p.description,
@@ -629,6 +632,22 @@ export function ViennaStoreTab({ status, guildData, onRefresh }: ViennaStoreTabP
                   />
                 )}
               </div>
+              <div className="sm:col-span-2">
+                <label className="block text-xs font-medium text-slate-300">
+                  Penanggung Jawab / Penjual Produk (Username / Nama Penjual)
+                </label>
+                <input
+                  type="text"
+                  maxLength={80}
+                  value={productForm.sellerName}
+                  onChange={(e) => setProductForm({ ...productForm, sellerName: e.target.value })}
+                  placeholder="Contoh: @username_penjual, nama tampilan, atau Discord User ID"
+                  className="mt-1.5 w-full rounded-lg border border-slate-800 bg-slate-950 px-3 py-2 text-sm text-slate-100 placeholder:text-slate-600 focus:border-indigo-500 focus:outline-none"
+                />
+                <p className="mt-1 text-[11px] text-slate-500">
+                  Saat pembeli membuka tiket produk ini, hanya pembeli dan penanggung jawab tersebut yang bisa membalas di tiket.
+                </p>
+              </div>
             </div>
 
             <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
@@ -741,6 +760,12 @@ export function ViennaStoreTab({ status, guildData, onRefresh }: ViennaStoreTabP
                   Kode {productForm.code.trim() || 'PRD-XXXX'}
                 </span>
               </p>
+              {productForm.sellerName.trim() && (
+                <p className="mt-1 text-xs text-slate-300">
+                  Penanggung Jawab:{' '}
+                  <span className="font-semibold text-indigo-300">{productForm.sellerName.trim()}</span>
+                </p>
+              )}
               <ul className="mt-3 list-disc space-y-1 pl-5 text-sm text-slate-200">
                 {previewBullets.map((line, i) => (
                   <li key={i}>{line}</li>
@@ -766,6 +791,7 @@ export function ViennaStoreTab({ status, guildData, onRefresh }: ViennaStoreTabP
                 <tr className="border-b border-slate-800 text-xs text-slate-400">
                   <th className="py-2.5 pr-4 font-medium">Kode</th>
                   <th className="py-2.5 pr-4 font-medium">Nama Produk</th>
+                  <th className="py-2.5 pr-4 font-medium">Penjual / PJ</th>
                   <th className="py-2.5 pr-4 font-medium">Harga</th>
                   <th className="py-2.5 pr-4 font-medium">Channel Tujuan</th>
                   <th className="py-2.5 text-right font-medium">Aksi</th>
@@ -780,6 +806,18 @@ export function ViennaStoreTab({ status, guildData, onRefresh }: ViennaStoreTabP
                         {prod.code}
                       </td>
                       <td className="py-3 pr-4 font-medium text-slate-100">{prod.name}</td>
+                      <td className="py-3 pr-4 text-xs">
+                        {prod.sellerName ? (
+                          <div className="flex flex-col">
+                            <span className="font-medium text-slate-200">{prod.sellerName}</span>
+                            <span className={prod.sellerUserId ? 'text-[10px] text-emerald-400' : 'text-[10px] text-amber-400'}>
+                              {prod.sellerUserId ? 'Terhubung' : 'Belum cocok member'}
+                            </span>
+                          </div>
+                        ) : (
+                          <span className="text-slate-500">Semua admin</span>
+                        )}
+                      </td>
                       <td className="py-3 pr-4 font-mono tabular-nums text-slate-200">
                         {formatRupiah(prod.price)}
                       </td>
@@ -870,6 +908,7 @@ export function ViennaStoreTab({ status, guildData, onRefresh }: ViennaStoreTabP
                 <tr className="border-b border-slate-800 text-xs text-slate-400">
                   <th className="px-6 py-3 font-medium">Kode</th>
                   <th className="px-6 py-3 font-medium">Produk</th>
+                  <th className="px-6 py-3 font-medium">Penjual / PJ</th>
                   <th className="px-6 py-3 font-medium">Nominal</th>
                   <th className="px-6 py-3 font-medium">Status</th>
                   <th className="px-6 py-3 font-medium">Waktu</th>
@@ -882,6 +921,9 @@ export function ViennaStoreTab({ status, guildData, onRefresh }: ViennaStoreTabP
                       #{inv.ticketCode}
                     </td>
                     <td className="px-6 py-3 font-medium text-slate-200">{inv.product}</td>
+                    <td className="px-6 py-3 text-xs text-slate-300">
+                      {inv.sellerName || '-'}
+                    </td>
                     <td className="px-6 py-3 font-mono tabular-nums text-slate-200">
                       {formatRupiah(inv.amount)}
                     </td>

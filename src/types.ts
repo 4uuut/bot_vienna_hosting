@@ -120,6 +120,10 @@ export interface ActiveTicket {
   userId: string;
   username: string;
   type: TicketType;
+  productId?: string;
+  productCode?: string;
+  sellerName?: string;
+  sellerUserId?: string;
   createdAt: number;
 }
 
@@ -134,6 +138,8 @@ export interface QrisInvoice {
   product: string;
   amount: number;
   proofUrl: string | null;
+  sellerName?: string;
+  sellerUserId?: string;
   status: 'unpaid' | 'pending' | 'paid' | 'denied';
   createdAt: number;
   updatedAt: number;
@@ -148,6 +154,8 @@ export interface ManualProduct {
   imageUrl: string;
   channelId: string;
   footer: string;
+  sellerName?: string;
+  sellerUserId?: string;
   messageId: string | null;
   createdAt: number;
   updatedAt: number;

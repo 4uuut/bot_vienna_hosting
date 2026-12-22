@@ -23,6 +23,8 @@ import {
   handleMessageCreate,
   publishManualProductCard,
   refreshSavedPanelsOnStartup,
+  resolveSellerMember,
+  sanitizeSellerName,
   syncGuildInviteCache,
 } from './bot/handlers.ts';
 import {
@@ -961,6 +963,26 @@ app.post('/api/bot/products', async (req: Request, res: Response) => {
       ? body.footer.trim().slice(0, 120)
       : 'Powered by Vienna • Support Server';
 
+  const rawSellerUserId =
+    typeof body.sellerUserId === 'string' && body.sellerUserId.trim()
+      ? isSnowflakeOrEmpty(body.sellerUserId)
+      : '';
+  if (rawSellerUserId === null) {
+    res.status(400).json({ error: 'Seller User ID tidak valid (harus Discord User ID 17–22 digit).' });
+    return;
+  }
+
+  let sellerName = sanitizeSellerName(typeof body.sellerName === 'string' ? body.sellerName : '');
+  let sellerUserId = rawSellerUserId || undefined;
+  if ((sellerName || sellerUserId) && client?.isReady()) {
+    const guild = client.guilds.cache.get(guildId) ?? (await client.guilds.fetch(guildId).catch(() => null));
+    if (guild) {
+      const resolved = await resolveSellerMember(guild, sellerName, sellerUserId);
+      sellerName = resolved.displayName || sellerName;
+      sellerUserId = resolved.userId ?? sellerUserId;
+    }
+  }
+
   const now = Date.now();
   const product: ManualProduct = {
     id: `prod-${crypto.randomUUID().slice(0, 8)}`,
@@ -971,6 +993,8 @@ app.post('/api/bot/products', async (req: Request, res: Response) => {
     imageUrl,
     channelId,
     footer,
+    ...(sellerName ? { sellerName } : {}),
+    ...(sellerUserId ? { sellerUserId } : {}),
     messageId: null,
     createdAt: now,
     updatedAt: now,
@@ -978,7 +1002,11 @@ app.post('/api/bot/products', async (req: Request, res: Response) => {
 
   gData.products.unshift(product);
   saveStore(store);
-  pushLog('system', `Produk manual ditambahkan: ${name} [${code}]`, `Rp ${price.toLocaleString('id-ID')}`);
+  pushLog(
+    'system',
+    `Produk manual ditambahkan: ${name} [${code}]${sellerName ? ` (PJ: ${sellerName})` : ''}`,
+    `Rp ${price.toLocaleString('id-ID')}`
+  );
 
   let published = false;
   let publishError: string | null = null;
@@ -1079,6 +1107,45 @@ app.put('/api/bot/products/:id', async (req: Request, res: Response) => {
         return;
       }
       imageUrl = resolved.imageUrl ?? raw;
+    }
+  }
+
+  if (body.sellerName !== undefined || body.sellerUserId !== undefined) {
+    const rawSellerUserId =
+      body.sellerUserId !== undefined ? isSnowflakeOrEmpty(body.sellerUserId) : '';
+    if (rawSellerUserId === null) {
+      res.status(400).json({ error: 'Seller User ID tidak valid (harus Discord User ID 17–22 digit).' });
+      return;
+    }
+
+    let nextSellerName =
+      body.sellerName !== undefined
+        ? sanitizeSellerName(typeof body.sellerName === 'string' ? body.sellerName : '')
+        : existing.sellerName ?? '';
+    let nextSellerUserId: string | undefined = rawSellerUserId || undefined;
+
+    if (!nextSellerName && !nextSellerUserId) {
+      delete existing.sellerName;
+      delete existing.sellerUserId;
+    } else {
+      if (client?.isReady()) {
+        const guild = client.guilds.cache.get(guildId) ?? (await client.guilds.fetch(guildId).catch(() => null));
+        if (guild) {
+          const resolved = await resolveSellerMember(guild, nextSellerName, nextSellerUserId);
+          nextSellerName = resolved.displayName || nextSellerName;
+          nextSellerUserId = resolved.userId ?? nextSellerUserId;
+        }
+      }
+      if (nextSellerName) {
+        existing.sellerName = nextSellerName;
+      } else {
+        delete existing.sellerName;
+      }
+      if (nextSellerUserId) {
+        existing.sellerUserId = nextSellerUserId;
+      } else {
+        delete existing.sellerUserId;
+      }
     }
   }
 

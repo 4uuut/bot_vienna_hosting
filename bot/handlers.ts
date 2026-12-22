@@ -65,6 +65,7 @@ import {
   resolveImageOrPinterestUrl,
 } from './utils.ts';
 import type {
+  ActiveTicket,
   AutoModRuleKey,
   GuildViennaData,
   LogCategory,
@@ -470,6 +471,118 @@ async function sendPurchaseLogMessage(params: {
   return { id: sent.id, channelId: logCh.id };
 }
 
+export function sanitizeSellerName(raw?: string | null): string {
+  if (!raw || typeof raw !== 'string') return '';
+  return raw
+    .replace(/@(everyone|here)/gi, '$1')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, 80);
+}
+
+function formatSellerMentionOrName(sellerName?: string | null, sellerUserId?: string | null): string {
+  const cleanName = sanitizeSellerName(sellerName);
+  if (sellerUserId && /^\d{17,22}$/.test(sellerUserId)) {
+    const cleanNoMention = cleanName.replace(/^<@!?(\d+)>$/, '').replace(/^@/, '').trim();
+    if (!cleanNoMention || cleanNoMention === sellerUserId) {
+      return `<@${sellerUserId}>`;
+    }
+    return `<@${sellerUserId}> (${cleanNoMention})`;
+  }
+  return cleanName;
+}
+
+export async function resolveSellerMember(
+  guild: Guild,
+  rawSellerName?: string | null,
+  rawSellerUserId?: string | null
+): Promise<{ userId: string | null; displayName: string }> {
+  const cleanDisplay = sanitizeSellerName(rawSellerName);
+
+  if (rawSellerUserId && /^\d{17,22}$/.test(rawSellerUserId.trim())) {
+    const uid = rawSellerUserId.trim();
+    const cached = guild.members?.cache?.get?.(uid);
+    return {
+      userId: uid,
+      displayName: cleanDisplay || cached?.displayName || cached?.user?.username || uid,
+    };
+  }
+
+  if (!cleanDisplay) {
+    return { userId: null, displayName: '' };
+  }
+
+  const mentionMatch = cleanDisplay.match(/^<@!?(\d{17,22})>$/) ?? cleanDisplay.match(/^(\d{17,22})$/);
+  if (mentionMatch) {
+    const uid = mentionMatch[1];
+    const cached = guild.members?.cache?.get?.(uid);
+    return {
+      userId: uid,
+      displayName: cached?.displayName || cached?.user?.username || cleanDisplay,
+    };
+  }
+
+  const needle = cleanDisplay.replace(/^@/, '').trim().toLowerCase();
+  if (!needle || needle === 'everyone' || needle === 'here') {
+    return { userId: null, displayName: cleanDisplay };
+  }
+
+  const matchesMember = (m: GuildMember): boolean => {
+    const candidates = [
+      m.user?.username,
+      m.user?.tag,
+      m.user?.globalName,
+      m.displayName,
+      m.nickname,
+    ]
+      .filter((v): v is string => typeof v === 'string' && v.trim().length > 0)
+      .map((v) => v.trim().toLowerCase());
+    return candidates.includes(needle);
+  };
+
+  const cachedMembers = guild.members?.cache;
+  if (cachedMembers && typeof cachedMembers.find === 'function') {
+    const hit = cachedMembers.find(matchesMember);
+    if (hit) {
+      return { userId: hit.id, displayName: cleanDisplay };
+    }
+  }
+
+  if (guild.members && typeof guild.members.fetch === 'function') {
+    try {
+      const fetched = await guild.members.fetch({ query: cleanDisplay.replace(/^@/, '').trim(), limit: 5 });
+      if (fetched && typeof fetched.find === 'function') {
+        const exact = fetched.find(matchesMember);
+        if (exact) {
+          return { userId: exact.id, displayName: cleanDisplay };
+        }
+        if (fetched.size === 1) {
+          const single = fetched.first();
+          if (single) {
+            return { userId: single.id, displayName: cleanDisplay };
+          }
+        }
+      }
+    } catch {
+      // Ignore fetch errors (e.g. missing intent or rate limit) and fall back to display name only
+    }
+  }
+
+  return { userId: null, displayName: cleanDisplay };
+}
+
+export function isTicketSellerOrAdmin(
+  member: GuildMember | null,
+  ticket: Pick<ActiveTicket, 'sellerUserId'> | undefined,
+  gData: GuildViennaData
+): boolean {
+  if (isBotAdmin(member, gData)) return true;
+  if (ticket?.sellerUserId && member?.id && ticket.sellerUserId === member.id) {
+    return true;
+  }
+  return false;
+}
+
 export function buildManualProductCardPayload(params: {
   client: Client;
   guild: Guild;
@@ -493,7 +606,12 @@ export function buildManualProductCardPayload(params: {
     .join('\n');
 
   const priceBadge = `\`Rp${Math.max(0, Math.round(product.price)).toLocaleString('id-ID')}\` · Kode \`${product.code}\``;
-  const body = [`## ${resolvedName}`, priceBadge, formattedBullets].filter(Boolean).join('\n');
+  const cleanSeller = sanitizeSellerName(product.sellerName);
+  const sellerLine =
+    cleanSeller || product.sellerUserId
+      ? `Penanggung Jawab: ${product.sellerUserId && /^\d{17,22}$/.test(product.sellerUserId) ? `<@${product.sellerUserId}>` : `**${cleanSeller}**`}`
+      : '';
+  const body = [`## ${resolvedName}`, priceBadge, sellerLine, formattedBullets].filter(Boolean).join('\n');
 
   const row = new ActionRowBuilder<ButtonBuilder>().addComponents(
     new ButtonBuilder()
@@ -574,17 +692,23 @@ function buildPurchaseWelcomeCard(params: {
   amount: number;
   invoiceId: string;
   products: ManualProduct[];
+  sellerName?: string;
+  sellerUserId?: string;
 }): ContainerBuilder {
-  const { userId, ticketCode, productName, productCode, amount, invoiceId, products } = params;
-  const greeting = `Halo <@${userId}>! Terima kasih sudah membuka tiket pembelian **#${ticketCode}**.`;
+  const { userId, ticketCode, productName, productCode, amount, invoiceId, products, sellerName, sellerUserId } = params;
+  const sellerLabel = formatSellerMentionOrName(sellerName, sellerUserId);
+  const greeting = sellerUserId
+    ? `Halo <@${userId}>! Terima kasih sudah membuka tiket pembelian **#${ticketCode}**. Tiket ini ditangani langsung oleh <@${sellerUserId}>.`
+    : `Halo <@${userId}>! Terima kasih sudah membuka tiket pembelian **#${ticketCode}**.`;
   const formatBlock = [
     '**FORMAT PEMBELIAN**',
-    `• Pembeli      : <@${userId}>`,
-    `• Kode Produk  : \`${productCode || 'ISI-KODE-PRODUK'}\``,
-    `• Nama Produk  : ${productName}`,
-    `• Nominal      : ${amount > 0 ? formatRupiah(amount) : 'Sesuai Produk'}`,
-    `• Kode Tiket   : \`#${ticketCode}\``,
-    '• Catatan      : (isi detail/jumlah bila ada)',
+    `• Pembeli          : <@${userId}>`,
+    `• Kode Produk      : \`${productCode || 'ISI-KODE-PRODUK'}\``,
+    `• Nama Produk      : ${productName}`,
+    `• Nominal          : ${amount > 0 ? formatRupiah(amount) : 'Sesuai Produk'}`,
+    ...(sellerLabel ? [`• Penanggung Jawab : ${sellerLabel}`] : []),
+    `• Kode Tiket       : \`#${ticketCode}\``,
+    '• Catatan          : (isi detail/jumlah bila ada)',
   ].join('\n');
   const guide =
     'Ketik **qris** / **kris** / **kode pembayaran** di channel ini atau tekan tombol **Kirim QRIS** di bawah jika ingin langsung membayar dengan QRIS.';
@@ -595,11 +719,14 @@ function buildPurchaseWelcomeCard(params: {
       .setCustomId(`vienna_ticket_product_select:${ticketCode}`)
       .setPlaceholder('Pilih produk dari katalog toko (opsional)')
       .addOptions(
-        products.slice(0, 25).map((p) => ({
-          label: `${p.name} (${p.code})`.slice(0, 100),
-          description: `${formatRupiah(p.price)} • Kode: ${p.code}`.slice(0, 100),
-          value: p.id,
-        }))
+        products.slice(0, 25).map((p) => {
+          const sellerHint = sanitizeSellerName(p.sellerName);
+          return {
+            label: `${p.name} (${p.code})`.slice(0, 100),
+            description: `${formatRupiah(p.price)} • ${sellerHint ? `PJ: ${sellerHint}` : `Kode: ${p.code}`}`.slice(0, 100),
+            value: p.id,
+          };
+        })
       );
     rows.push(new ActionRowBuilder<StringSelectMenuBuilder>().addComponents(select));
   }
@@ -613,7 +740,7 @@ function buildPurchaseWelcomeCard(params: {
         .setStyle(ButtonStyle.Primary),
       new ButtonBuilder()
         .setCustomId(`vienna_ticket_close:${ticketCode}`)
-        .setLabel('Close Ticket (Admin)')
+        .setLabel(sellerUserId ? 'Close Ticket' : 'Close Ticket (Admin)')
         .setEmoji('🔒')
         .setStyle(ButtonStyle.Danger)
     )
@@ -622,7 +749,9 @@ function buildPurchaseWelcomeCard(params: {
   return buildTextContainer({
     title: `🛒 Ticket Purchase • #${ticketCode}`,
     description: `${greeting}\n\n${formatBlock}\n\n${guide}`,
-    footer: 'Invoice masuk otomatis ke Riwayat Invoice QRIS Manual • Hanya pembuat tiket & admin yang melihat channel ini.',
+    footer: sellerUserId
+      ? 'Invoice masuk otomatis ke Riwayat Invoice QRIS Manual • Hanya pembeli & penanggung jawab produk yang dapat membalas.'
+      : 'Invoice masuk otomatis ke Riwayat Invoice QRIS Manual • Hanya pembuat tiket & admin yang melihat channel ini.',
     actionRows: rows,
   });
 }
@@ -727,6 +856,8 @@ async function sendOrCreateQrisForChannel(params: {
       product: `Order Tiket #${ticketCode}`,
       amount: 0,
       proofUrl: null,
+      sellerName: activeTicket?.sellerName,
+      sellerUserId: activeTicket?.sellerUserId,
       status: 'unpaid',
       createdAt: Date.now(),
       updatedAt: Date.now(),
@@ -1376,16 +1507,18 @@ export async function handleMessageCreate(
         inv.updatedAt = Date.now();
         pendingProofUploads.delete(proofKey);
 
+        const sellerFieldLabel = formatSellerMentionOrName(inv.sellerName, inv.sellerUserId);
         const reviewEmbed = new EmbedBuilder()
           .setColor(0xf59e0b)
           .setTitle(`Bukti Pembayaran • #${inv.ticketCode}`)
           .addFields(
             { name: 'Pembeli', value: `<@${message.author.id}>`, inline: true },
             { name: 'Produk', value: inv.product, inline: true },
-            { name: 'Nominal', value: formatRupiah(inv.amount), inline: true }
+            { name: 'Nominal', value: formatRupiah(inv.amount), inline: true },
+            ...(sellerFieldLabel ? [{ name: 'Penanggung Jawab', value: sellerFieldLabel, inline: true }] : [])
           )
           .setImage(firstAtt.url)
-          .setFooter({ text: 'Admin: jalankan /acc payment di channel ini untuk menyetujui' })
+          .setFooter({ text: 'Penjual/Admin: jalankan /acc payment di channel ini untuk menyetujui' })
           .setTimestamp();
 
         const denyRow = new ActionRowBuilder<ButtonBuilder>().addComponents(
@@ -2433,13 +2566,15 @@ export async function handleSlashCommand(
   }
 
   if (interaction.commandName === 'acc' && interaction.options.getSubcommand() === 'payment') {
-    if (!isBotAdmin(member, gData)) {
-      await interaction.reply({ content: 'Hanya Admin bot yang dapat menyetujui pembayaran.', flags: MessageFlags.Ephemeral });
-      return;
-    }
+    const activeTicketForAcc = gData.activeTickets.find((t) => t.channelId === interaction.channelId);
     const pendingInChannel = gData.invoices.filter(
       (i) => i.channelId === interaction.channelId && i.status === 'pending'
     );
+    const sellerTicketRef = activeTicketForAcc ?? (pendingInChannel[0]?.sellerUserId ? { sellerUserId: pendingInChannel[0].sellerUserId } : undefined);
+    if (!isTicketSellerOrAdmin(member, sellerTicketRef, gData)) {
+      await interaction.reply({ content: 'Hanya Penanggung Jawab produk atau Admin bot yang dapat menyetujui pembayaran.', flags: MessageFlags.Ephemeral });
+      return;
+    }
     if (pendingInChannel.length !== 1) {
       await interaction.reply({
         content:
@@ -3153,8 +3288,16 @@ export async function handleButton(
           ? gData.ticket.reportCategoryId
           : gData.ticket.questionCategoryId;
 
+    const selectedInfo = type === 'purchase' ? extractPricelistInfo(interaction, gData) : { name: null, price: 0, matchedProduct: null };
+    const selectedProd = selectedInfo.matchedProduct;
+    const resolvedSeller =
+      type === 'purchase' && selectedProd
+        ? await resolveSellerMember(guild, selectedProd.sellerName, selectedProd.sellerUserId)
+        : { userId: null, displayName: '' };
+    const hasAssignedSeller = Boolean(resolvedSeller.userId);
+
     const botUserId = client.user?.id ?? guild.client?.user?.id;
-    const permissionOverwrites = [
+    const permissionOverwrites: Array<{ id: string; allow?: bigint[]; deny?: bigint[] }> = [
       { id: guild.roles.everyone.id, deny: [PermissionFlagsBits.ViewChannel] },
       {
         id: interaction.user.id,
@@ -3174,12 +3317,33 @@ export async function handleButton(
                 PermissionFlagsBits.SendMessages,
                 PermissionFlagsBits.ManageChannels,
                 PermissionFlagsBits.AttachFiles,
+                PermissionFlagsBits.ManageRoles,
               ],
             },
           ]
         : []),
     ];
-    if (gData.adminRoleId) {
+
+    if (hasAssignedSeller && resolvedSeller.userId) {
+      permissionOverwrites.push({
+        id: resolvedSeller.userId,
+        allow: [
+          PermissionFlagsBits.ViewChannel,
+          PermissionFlagsBits.SendMessages,
+          PermissionFlagsBits.AttachFiles,
+          PermissionFlagsBits.EmbedLinks,
+          PermissionFlagsBits.ReadMessageHistory,
+          PermissionFlagsBits.ManageMessages,
+        ],
+      });
+      if (gData.adminRoleId) {
+        permissionOverwrites.push({
+          id: gData.adminRoleId,
+          allow: [PermissionFlagsBits.ViewChannel, PermissionFlagsBits.ReadMessageHistory],
+          deny: [PermissionFlagsBits.SendMessages],
+        });
+      }
+    } else if (gData.adminRoleId) {
       permissionOverwrites.push({
         id: gData.adminRoleId,
         allow: [
@@ -3208,22 +3372,29 @@ export async function handleButton(
       });
     }
 
-    gData.activeTickets.push({
+    const activeTicketEntry: ActiveTicket = {
       code,
       channelId: ticketChannel.id,
       userId: interaction.user.id,
       username: interaction.user.username,
       type,
+      ...(selectedProd
+        ? {
+            productId: selectedProd.id,
+            productCode: selectedProd.code,
+          }
+        : {}),
+      ...(resolvedSeller.displayName ? { sellerName: resolvedSeller.displayName } : {}),
+      ...(resolvedSeller.userId ? { sellerUserId: resolvedSeller.userId } : {}),
       createdAt: Date.now(),
-    });
+    };
+    gData.activeTickets.push(activeTicketEntry);
     saveStore(store);
 
     const ticketLabel = type === 'purchase' ? 'Purchase' : type === 'report' ? 'Report' : 'Question';
     const ticketEmoji = type === 'purchase' ? '🛒' : type === 'report' ? '❗' : '❔';
 
     if (type === 'purchase') {
-      const selectedInfo = extractPricelistInfo(interaction, gData);
-      const selectedProd = selectedInfo.matchedProduct;
       const productCode = selectedProd?.code ?? '';
       const productName = selectedProd?.name ?? selectedInfo.name ?? `Order Tiket #${code}`;
       const productPrice = selectedProd?.price ?? selectedInfo.price ?? 0;
@@ -3241,6 +3412,8 @@ export async function handleButton(
         product: invoiceLabel,
         amount: productPrice,
         proofUrl: null,
+        ...(resolvedSeller.displayName ? { sellerName: resolvedSeller.displayName } : {}),
+        ...(resolvedSeller.userId ? { sellerUserId: resolvedSeller.userId } : {}),
         status: 'unpaid',
         createdAt: Date.now(),
         updatedAt: Date.now(),
@@ -3255,24 +3428,34 @@ export async function handleButton(
         amount: productPrice,
         invoiceId,
         products: gData.products,
+        sellerName: resolvedSeller.displayName || undefined,
+        sellerUserId: resolvedSeller.userId || undefined,
       });
+      const mentionUsers = Array.from(
+        new Set([interaction.user.id, ...(resolvedSeller.userId ? [resolvedSeller.userId] : [])])
+      );
       const sentWelcome = await ticketChannel.send({
         components: [welcomeCard],
         flags: MessageFlags.IsComponentsV2,
-        allowedMentions: { users: [interaction.user.id], parse: [] },
+        allowedMentions: { users: mentionUsers, parse: [] },
       });
       newInv.invoiceMessageId = sentWelcome.id;
       saveStore(store);
 
+      const sellerLogDetail = resolvedSeller.displayName ? ` · PJ: ${resolvedSeller.displayName}` : '';
       ctx.pushLog(
         'ticket',
-        selectedInfo.name ? `Tiket #${code} (${type} · ${invoiceLabel}) dibuka` : `Tiket #${code} (${type}) dibuka`,
+        selectedInfo.name
+          ? `Tiket #${code} (${type} · ${invoiceLabel}${sellerLogDetail}) dibuka`
+          : `Tiket #${code} (${type}) dibuka`,
         interaction.user.tag
       );
       await replyOrEditSafe(
         interaction,
         {
-          content: `Tiket Anda berhasil dibuat di <#${ticketChannel.id}>.`,
+          content: resolvedSeller.userId
+            ? `Tiket Anda berhasil dibuat di <#${ticketChannel.id}> dan telah terhubung ke penanggung jawab <@${resolvedSeller.userId}>.`
+            : `Tiket Anda berhasil dibuat di <#${ticketChannel.id}>.`,
           flags: MessageFlags.Ephemeral,
         },
         deferred
@@ -3327,8 +3510,10 @@ export async function handleButton(
   if (interaction.customId.startsWith('vienna_ticket_qris:')) {
     const invoiceId = interaction.customId.slice('vienna_ticket_qris:'.length).trim();
     const inv = gData.invoices.find((i) => i.id === invoiceId);
-    if (inv && inv.buyerId && inv.buyerId !== interaction.user.id && !isBotAdmin(member, gData)) {
-      await interaction.reply({ content: 'Tombol QRIS tiket ini khusus pemilik tiket atau Admin.', flags: MessageFlags.Ephemeral });
+    const activeTicket = gData.activeTickets.find((t) => t.channelId === interaction.channelId || (inv && t.code === inv.ticketCode));
+    const sellerRef = activeTicket ?? (inv?.sellerUserId ? { sellerUserId: inv.sellerUserId } : undefined);
+    if (inv && inv.buyerId && inv.buyerId !== interaction.user.id && !isTicketSellerOrAdmin(member, sellerRef, gData)) {
+      await interaction.reply({ content: 'Tombol QRIS tiket ini khusus pemilik tiket, penanggung jawab produk, atau Admin.', flags: MessageFlags.Ephemeral });
       return;
     }
     const ch = interaction.channel;
@@ -3367,12 +3552,13 @@ export async function handleButton(
     interaction.customId.startsWith('ticket:close:') ||
     interaction.customId.startsWith('ticket:confirm:')
   ) {
-    if (!isBotAdmin(member, gData)) {
-      await interaction.reply({ content: 'Hanya Admin yang dapat menutup tiket ini.', flags: MessageFlags.Ephemeral });
-      return;
-    }
     const parts = interaction.customId.split(':');
     const code = parts[parts.length - 1] ?? '';
+    const activeTicket = gData.activeTickets.find((t) => t.code === code || t.channelId === interaction.channelId);
+    if (!isTicketSellerOrAdmin(member, activeTicket, gData)) {
+      await interaction.reply({ content: 'Hanya Penanggung Jawab produk atau Admin yang dapat menutup tiket ini.', flags: MessageFlags.Ephemeral });
+      return;
+    }
     gData.activeTickets = gData.activeTickets.filter((t) => t.code !== code && t.channelId !== interaction.channelId);
     saveStore(store);
     ctx.pushLog('ticket', `Tiket #${code} ditutup`, `Oleh ${interaction.user.tag}`);
@@ -3420,13 +3606,15 @@ export async function handleButton(
     interaction.customId.startsWith('vienna_qris_deny:') ||
     interaction.customId.startsWith('payment:deny:')
   ) {
-    if (!isBotAdmin(member, gData)) {
-      await interaction.reply({ content: 'Hanya Admin yang dapat menolak pembayaran.', flags: MessageFlags.Ephemeral });
-      return;
-    }
     const parts = interaction.customId.split(':');
     const invoiceId = parts[parts.length - 1] ?? '';
     const inv = gData.invoices.find((i) => i.id === invoiceId);
+    const activeTicket = gData.activeTickets.find((t) => t.channelId === interaction.channelId || (inv && t.code === inv.ticketCode));
+    const sellerRef = activeTicket ?? (inv?.sellerUserId ? { sellerUserId: inv.sellerUserId } : undefined);
+    if (!isTicketSellerOrAdmin(member, sellerRef, gData)) {
+      await interaction.reply({ content: 'Hanya Penanggung Jawab produk atau Admin yang dapat menolak pembayaran.', flags: MessageFlags.Ephemeral });
+      return;
+    }
     if (!inv || inv.status !== 'pending') {
       await interaction.reply({ content: 'Transaksi tidak berstatus pending.', flags: MessageFlags.Ephemeral });
       return;
@@ -4188,6 +4376,17 @@ export async function handleStringSelect(
     }
 
     const ticketCode = interaction.customId.slice('vienna_ticket_product_select:'.length).trim();
+    const resolvedSeller = await resolveSellerMember(interaction.guild, prod.sellerName, prod.sellerUserId);
+    const activeTicket = gData.activeTickets.find(
+      (t) => t.code === ticketCode || t.channelId === interaction.channelId
+    );
+    if (activeTicket) {
+      activeTicket.productId = prod.id;
+      activeTicket.productCode = prod.code;
+      activeTicket.sellerName = resolvedSeller.displayName || undefined;
+      activeTicket.sellerUserId = resolvedSeller.userId || undefined;
+    }
+
     let inv = gData.invoices.find(
       (i) => i.channelId === interaction.channelId && i.status === 'unpaid'
     );
@@ -4203,6 +4402,8 @@ export async function handleStringSelect(
         product: `${prod.name} [${prod.code}]`,
         amount: prod.price,
         proofUrl: null,
+        sellerName: resolvedSeller.displayName || undefined,
+        sellerUserId: resolvedSeller.userId || undefined,
         status: 'unpaid',
         createdAt: Date.now(),
         updatedAt: Date.now(),
@@ -4211,9 +4412,36 @@ export async function handleStringSelect(
     } else {
       inv.product = `${prod.name} [${prod.code}]`;
       inv.amount = prod.price;
+      inv.sellerName = resolvedSeller.displayName || undefined;
+      inv.sellerUserId = resolvedSeller.userId || undefined;
       inv.updatedAt = Date.now();
     }
     saveStore(store);
+
+    if (resolvedSeller.userId && interaction.channel && 'permissionOverwrites' in interaction.channel) {
+      const overwrites = interaction.channel.permissionOverwrites;
+      if (overwrites && typeof overwrites.edit === 'function') {
+        await overwrites
+          .edit(resolvedSeller.userId, {
+            ViewChannel: true,
+            SendMessages: true,
+            AttachFiles: true,
+            EmbedLinks: true,
+            ReadMessageHistory: true,
+            ManageMessages: true,
+          })
+          .catch(() => undefined);
+        if (gData.adminRoleId) {
+          await overwrites
+            .edit(gData.adminRoleId, {
+              ViewChannel: true,
+              ReadMessageHistory: true,
+              SendMessages: false,
+            })
+            .catch(() => undefined);
+        }
+      }
+    }
 
     const qrisRow = new ActionRowBuilder<ButtonBuilder>().addComponents(
       new ButtonBuilder()
@@ -4222,22 +4450,33 @@ export async function handleStringSelect(
         .setEmoji('💳')
         .setStyle(ButtonStyle.Primary)
     );
+    const sellerLabel = formatSellerMentionOrName(resolvedSeller.displayName, resolvedSeller.userId);
     const filledFormat = [
       '**FORMAT PEMBELIAN TERPILIH**',
-      `• Pembeli      : <@${interaction.user.id}>`,
-      `• Kode Produk  : \`${prod.code}\``,
-      `• Nama Produk  : **${prod.name}**`,
-      `• Nominal      : **${formatRupiah(prod.price)}**`,
-      `• Kode Tiket   : \`#${inv.ticketCode}\``,
+      `• Pembeli          : <@${interaction.user.id}>`,
+      `• Kode Produk      : \`${prod.code}\``,
+      `• Nama Produk      : **${prod.name}**`,
+      `• Nominal          : **${formatRupiah(prod.price)}**`,
+      ...(sellerLabel ? [`• Penanggung Jawab : ${sellerLabel}`] : []),
+      `• Kode Tiket       : \`#${inv.ticketCode}\``,
       '',
-      'Data sudah masuk ke **Riwayat Invoice QRIS Manual**. Ketik **qris** / **kris** atau tekan tombol **Kirim QRIS** untuk membayar.',
+      resolvedSeller.userId
+        ? `Tiket ini sekarang terkunci untuk pembeli & penanggung jawab <@${resolvedSeller.userId}>. Ketik **qris** / **kris** atau tekan tombol **Kirim QRIS** untuk membayar.`
+        : 'Data sudah masuk ke **Riwayat Invoice QRIS Manual**. Ketik **qris** / **kris** atau tekan tombol **Kirim QRIS** untuk membayar.',
     ].join('\n');
 
+    const mentionUsers = Array.from(
+      new Set([interaction.user.id, ...(resolvedSeller.userId ? [resolvedSeller.userId] : [])])
+    );
     await interaction.reply({
       content: filledFormat,
       components: [qrisRow],
-      allowedMentions: { users: [interaction.user.id], parse: [] },
+      allowedMentions: { users: mentionUsers, parse: [] },
     });
-    ctx.pushLog('ticket', `Produk ${prod.code} dipilih di tiket #${inv.ticketCode}`, formatRupiah(prod.price));
+    ctx.pushLog(
+      'ticket',
+      `Produk ${prod.code}${resolvedSeller.displayName ? ` (PJ: ${resolvedSeller.displayName})` : ''} dipilih di tiket #${inv.ticketCode}`,
+      formatRupiah(prod.price)
+    );
   }
 }

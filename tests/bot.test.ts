@@ -11,6 +11,7 @@ process.env.VIENNA_DATA_PATH = path.join(testDataDirectory, 'guilds.json');
 
 import { buildViennaSlashCommands } from '../bot/commands.ts';
 import {
+  buildManualProductCardPayload,
   buildPurchaseLogCard,
   buildVerifyContainer,
   handleButton,
@@ -20,10 +21,13 @@ import {
   handleModalSubmit,
   handleSlashCommand,
   handleStringSelect,
+  isTicketSellerOrAdmin,
   publishManualProductCard,
   refreshSavedPanelsOnStartup,
   renderInviterText,
   renderWelcomeText,
+  resolveSellerMember,
+  sanitizeSellerName,
 } from '../bot/handlers.ts';
 import { applyDeclarativeUpdate, buildExportBundle } from '../bot/importer.ts';
 import { sanitizeBridgeStatus, verifyBridgeSecret } from '../bot/bridge.ts';
@@ -1784,5 +1788,235 @@ test('music slash commands are registered and idle guild snapshot + controls res
   assert.ok(buildQueueEmbed(snap).toJSON().title);
   assert.equal(buildMusicControlRows(snap).length, 1);
 });
+
+test('seller helpers sanitize names, resolve guild members, and authorize ticket actions', async () => {
+  assert.equal(sanitizeSellerName('  @everyone  Penjual   Utama @here '), 'everyone Penjual Utama here');
+
+  const sellerMember = {
+    id: '222333444555666777',
+    displayName: 'Kak Rina',
+    nickname: 'Rina Store',
+    user: { username: 'rina_seller', tag: 'rina_seller#0', globalName: 'Rina Global' },
+  };
+  const cacheMap = new Map<string, typeof sellerMember>([[sellerMember.id, sellerMember]]);
+  const mockGuild = {
+    members: {
+      cache: {
+        get: (id: string) => cacheMap.get(id),
+        find: (fn: (m: typeof sellerMember) => boolean) => {
+          for (const m of cacheMap.values()) {
+            if (fn(m)) return m;
+          }
+          return undefined;
+        },
+      },
+    },
+  };
+
+  assert.equal((await resolveSellerMember(mockGuild as never, '@rina_seller')).userId, sellerMember.id);
+  assert.equal((await resolveSellerMember(mockGuild as never, 'Kak Rina')).userId, sellerMember.id);
+  assert.equal((await resolveSellerMember(mockGuild as never, sellerMember.id)).userId, sellerMember.id);
+  assert.equal((await resolveSellerMember(mockGuild as never, '@everyone')).userId, null);
+  assert.equal((await resolveSellerMember(mockGuild as never, 'tidak_ada')).userId, null);
+
+  const gData = ensureGuildData(structuredClone(DEFAULT_STORE), 'guild-seller-auth');
+  gData.adminRoleId = '999888777666555444';
+
+  const ticket = { sellerUserId: sellerMember.id };
+  assert.equal(isTicketSellerOrAdmin(makeAdminMember('guild-seller-auth', 'admin-1') as never, ticket, gData), true);
+  assert.equal(
+    isTicketSellerOrAdmin({ id: sellerMember.id, permissions: '0', roles: [] } as never, ticket, gData),
+    true
+  );
+  assert.equal(
+    isTicketSellerOrAdmin({ id: 'random-user', permissions: '0', roles: [] } as never, ticket, gData),
+    false
+  );
+});
+
+test('product Buy button and dropdown assign seller, lock adminRoleId send permission, and allow seller close', async () => {
+  const ctx = createRuntimeContext();
+  const client = makeMockClient();
+  const guild = makeMockGuild('guild-seller-ticket');
+  const gData = ensureGuildData(ctx.getStore(), guild.id);
+  gData.adminRoleId = '900000000000000001';
+  gData.ticket.purchaseCategoryId = 'cat-seller-1';
+
+  const sellerId = '800000000000000002';
+  const sellerMember = {
+    id: sellerId,
+    displayName: 'Seller Budi',
+    nickname: 'Budi',
+    user: { username: 'budi_store', tag: 'budi_store#0', globalName: 'Budi Store' },
+  };
+  const memberCache = new Map<string, typeof sellerMember>([[sellerId, sellerMember]]);
+  (guild as unknown as Record<string, unknown>).members = {
+    cache: {
+      get: (id: string) => memberCache.get(id),
+      find: (fn: (m: typeof sellerMember) => boolean) => {
+        for (const m of memberCache.values()) {
+          if (fn(m)) return m;
+        }
+        return undefined;
+      },
+    },
+  };
+
+  const product = {
+    id: 'prod-seller-1',
+    code: 'NITRO-1',
+    name: 'Nitro Boost 1 Bulan',
+    price: 35000,
+    description: 'Garansi penuh\nProses cepat',
+    imageUrl: '',
+    channelId: 'ch-catalog',
+    footer: 'Powered by Vienna',
+    sellerName: '@budi_store',
+    sellerUserId: undefined,
+    messageId: null,
+    createdAt: Date.now(),
+    updatedAt: Date.now(),
+  };
+  gData.products.push(product);
+
+  const cardJson = JSON.stringify(
+    buildManualProductCardPayload({ client: client as never, guild: guild as never, product, mediaUrl: null }).toJSON()
+  );
+  assert.match(cardJson, /Penanggung Jawab: \*\*@budi_store\*\*/);
+
+  const createdChannels: Array<Record<string, unknown>> = [];
+  const ticketMessages: Array<Record<string, unknown>> = [];
+  (guild.channels as unknown as { create: (opts: Record<string, unknown>) => Promise<Record<string, unknown>> }).create =
+    async (opts: Record<string, unknown>) => {
+      createdChannels.push(opts);
+      return {
+        id: 'ch-seller-ticket-1',
+        url: `https://discord.com/channels/${guild.id}/ch-seller-ticket-1`,
+        send: async (payload: Record<string, unknown>) => {
+          ticketMessages.push(payload);
+          return { id: 'msg-welcome-seller-1' };
+        },
+      };
+    };
+
+  const buyInteraction = {
+    customId: `vienna_pricelist_buy:${product.id}`,
+    guild,
+    deferred: false,
+    replied: false,
+    message: { components: [] },
+    user: { id: 'buyer-55', username: 'BuyerLima', tag: 'BuyerLima#0001' },
+    member: { id: 'buyer-55', guild, permissions: '0', roles: [] },
+    deferReply: async () => {
+      buyInteraction.deferred = true;
+    },
+    editReply: async () => {},
+    reply: async () => {},
+  };
+
+  await handleButton(client as never, buyInteraction as never, ctx);
+
+  assert.equal(createdChannels.length, 1);
+  const overwrites = createdChannels[0].permissionOverwrites as Array<{ id: string; allow?: bigint[]; deny?: bigint[] }>;
+  const sellerOw = overwrites.find((o) => o.id === sellerId);
+  const adminRoleOw = overwrites.find((o) => o.id === gData.adminRoleId);
+  assert.ok(sellerOw?.allow?.includes(PermissionFlagsBits.ViewChannel));
+  assert.ok(sellerOw?.allow?.includes(PermissionFlagsBits.SendMessages));
+  assert.ok(adminRoleOw?.allow?.includes(PermissionFlagsBits.ViewChannel));
+  assert.ok(adminRoleOw?.deny?.includes(PermissionFlagsBits.SendMessages));
+
+  const savedTicket = gData.activeTickets[0];
+  assert.equal(savedTicket.sellerUserId, sellerId);
+  assert.equal(savedTicket.sellerName, '@budi_store');
+  assert.equal(savedTicket.productCode, 'NITRO-1');
+  assert.equal(gData.invoices[0].sellerUserId, sellerId);
+  assert.equal(gData.invoices[0].sellerName, '@budi_store');
+
+  const welcomePayload = ticketMessages[0];
+  assert.match(JSON.stringify(welcomePayload.components), new RegExp(`<@${sellerId}>`));
+  const allowedMentions = welcomePayload.allowedMentions as { users: string[]; parse: string[] };
+  assert.deepEqual(allowedMentions.parse, []);
+  assert.ok(allowedMentions.users.includes('buyer-55'));
+  assert.ok(allowedMentions.users.includes(sellerId));
+
+  // Unrelated member cannot close
+  let deniedClose = '';
+  await handleButton(
+    client as never,
+    {
+      customId: `vienna_ticket_close:${savedTicket.code}`,
+      guild,
+      channelId: savedTicket.channelId,
+      user: { id: 'other-user', tag: 'Other#0001' },
+      member: { id: 'other-user', guild, permissions: '0', roles: [] },
+      reply: async (p: Record<string, unknown>) => {
+        deniedClose = String(p.content);
+      },
+    } as never,
+    ctx
+  );
+  assert.match(deniedClose, /Penanggung Jawab/);
+  assert.equal(ctx.getStore().guilds[guild.id].activeTickets.length, 1);
+
+  // Assigned seller CAN close
+  let sellerClose = '';
+  await handleButton(
+    client as never,
+    {
+      customId: `vienna_ticket_close:${savedTicket.code}`,
+      guild,
+      channelId: savedTicket.channelId,
+      user: { id: sellerId, tag: 'budi_store#0' },
+      member: { id: sellerId, guild, permissions: '0', roles: [] },
+      reply: async (p: unknown) => {
+        sellerClose = String(p);
+      },
+    } as never,
+    ctx
+  );
+  assert.match(sellerClose, /Tiket ditutup/);
+  assert.equal(ctx.getStore().guilds[guild.id].activeTickets.length, 0);
+
+  // Dropdown selection in an existing open purchase ticket locks channel to seller
+  const editedOverwrites: Array<{ id: string; perms: Record<string, boolean> }> = [];
+  let selectReply: Record<string, unknown> | undefined;
+  ctx.getStore().guilds[guild.id].activeTickets.push({
+    code: 'SEL999',
+    channelId: 'ch-open-select',
+    userId: 'buyer-66',
+    username: 'BuyerEnam',
+    type: 'purchase',
+    createdAt: Date.now(),
+  });
+  await handleStringSelect(
+    {
+      customId: 'vienna_ticket_product_select:SEL999',
+      guild,
+      channelId: 'ch-open-select',
+      channel: {
+        permissionOverwrites: {
+          edit: async (id: string, perms: Record<string, boolean>) => {
+            editedOverwrites.push({ id, perms });
+          },
+        },
+      },
+      values: [product.id],
+      user: { id: 'buyer-66', username: 'BuyerEnam', tag: 'BuyerEnam#0001' },
+      reply: async (p: Record<string, unknown>) => {
+        selectReply = p;
+      },
+    } as never,
+    ctx
+  );
+
+  assert.equal(editedOverwrites.length, 2);
+  assert.equal(editedOverwrites[0].id, sellerId);
+  assert.equal(editedOverwrites[0].perms.SendMessages, true);
+  assert.equal(editedOverwrites[1].id, gData.adminRoleId);
+  assert.equal(editedOverwrites[1].perms.SendMessages, false);
+  assert.match(String(selectReply?.content), new RegExp(`<@${sellerId}>`));
+  assert.equal(ctx.getStore().guilds[guild.id].activeTickets.find((t) => t.code === 'SEL999')?.sellerUserId, sellerId);
+});
+
 
 
