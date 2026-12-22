@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react';
-import type { FormEvent } from 'react';
-import { PackagePlus, Pencil, Save, Send, Trash2 } from 'lucide-react';
+import type { ChangeEvent, FormEvent } from 'react';
+import { ImagePlus, PackagePlus, Pencil, RotateCcw, Save, Send, Trash2 } from 'lucide-react';
 import type { BotStatusSnapshot, GuildViennaData, ManualProduct } from '../types';
 
 interface ViennaStoreTabProps {
@@ -50,6 +50,8 @@ export function ViennaStoreTab({ status, guildData, onRefresh }: ViennaStoreTabP
   const [productBusy, setProductBusy] = useState(false);
   const [productFeedback, setProductFeedback] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
   const [rowPublishChannels, setRowPublishChannels] = useState<Record<string, string>>({});
+  const [uploadingField, setUploadingField] = useState<string | null>(null);
+  const [previewVersion, setPreviewVersion] = useState<number>(() => Date.now());
 
   useEffect(() => {
     if (!guildData) return;
@@ -96,6 +98,107 @@ export function ViennaStoreTab({ status, guildData, onRefresh }: ViennaStoreTabP
         return;
       }
       setFeedback({ type: 'ok', text: 'Konfigurasi channel, role, dan aset gambar Vienna disimpan.' });
+      setPreviewVersion(Date.now());
+      await onRefresh();
+    } catch {
+      setFeedback({ type: 'err', text: 'Gagal menghubungi server.' });
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  async function handleAssetFileChange(
+    field:
+      | 'welcomeBackgroundUrl'
+      | 'verifyBannerUrl'
+      | 'ticketBannerUrl'
+      | 'qrisImageUrl'
+      | 'paymentLogImageUrl'
+      | 'productImageUrl',
+    e: ChangeEvent<HTMLInputElement>
+  ) {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+
+    if (file.size > 6 * 1024 * 1024) {
+      const msg = 'Ukuran file gambar maksimal 6 MB.';
+      if (field === 'productImageUrl') {
+        setProductFeedback({ type: 'err', text: msg });
+      } else {
+        setFeedback({ type: 'err', text: msg });
+      }
+      return;
+    }
+
+    setUploadingField(field);
+    if (field === 'productImageUrl') setProductFeedback(null);
+    else setFeedback(null);
+
+    try {
+      const dataUrl = await new Promise<string>((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onload = () => resolve(String(reader.result ?? ''));
+        reader.onerror = () => reject(new Error('Gagal membaca file gambar.'));
+        reader.readAsDataURL(file);
+      });
+
+      const res = await fetch('/api/bot/upload-asset', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ field, fileName: file.name, dataUrl }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        const errText = data.error ?? 'Gagal mengunggah gambar.';
+        if (field === 'productImageUrl') {
+          setProductFeedback({ type: 'err', text: errText });
+        } else {
+          setFeedback({ type: 'err', text: errText });
+        }
+        return;
+      }
+
+      if (field === 'productImageUrl') {
+        setProductForm((prev) => ({ ...prev, imageUrl: data.url }));
+        setProductFeedback({ type: 'ok', text: `Gambar produk berhasil diunggah (${file.name}).` });
+      } else {
+        setForm((prev) => ({ ...prev, [field]: data.url }));
+        setFeedback({ type: 'ok', text: `Gambar berhasil diunggah & aktif permanen (${file.name}).` });
+        if (field === 'welcomeBackgroundUrl') {
+          setPreviewVersion(Date.now());
+        }
+      }
+      await onRefresh();
+    } catch {
+      const errText = 'Gagal mengunggah gambar ke server.';
+      if (field === 'productImageUrl') {
+        setProductFeedback({ type: 'err', text: errText });
+      } else {
+        setFeedback({ type: 'err', text: errText });
+      }
+    } finally {
+      setUploadingField(null);
+    }
+  }
+
+  async function handleResetWelcomeBackground() {
+    setFeedback(null);
+    setSaving(true);
+    try {
+      const res = await fetch('/api/bot/vienna-config', {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ ...form, welcomeBackgroundUrl: '' }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        setFeedback({ type: 'err', text: data.error ?? 'Gagal mereset latar welcome.' });
+        return;
+      }
+      setForm((prev) => ({ ...prev, welcomeBackgroundUrl: '' }));
+      setPreviewVersion(Date.now());
+      setFeedback({ type: 'ok', text: 'Latar welcome direset ke taman bunga bawaan bot.' });
       await onRefresh();
     } catch {
       setFeedback({ type: 'err', text: 'Gagal menghubungi server.' });
@@ -330,9 +433,12 @@ export function ViennaStoreTab({ status, guildData, onRefresh }: ViennaStoreTabP
             </div>
 
             <div className="border-t border-slate-800 pt-4 space-y-3">
-              <h3 className="text-xs font-semibold text-slate-300">
-                URL Gambar Banner &amp; QRIS (HTTPS)
-              </h3>
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <h3 className="text-xs font-semibold text-slate-300">
+                  Gambar Banner &amp; QRIS (Upload Langsung atau Link HTTPS / Google Drive Publik)
+                </h3>
+                <span className="text-[11px] text-slate-500">PNG · JPG · WEBP · GIF (maks 6 MB)</span>
+              </div>
               {(
                 [
                   ['Welcome Background URL', 'welcomeBackgroundUrl'],
@@ -343,16 +449,54 @@ export function ViennaStoreTab({ status, guildData, onRefresh }: ViennaStoreTabP
                 ] as const
               ).map(([label, key]) => (
                 <div key={key}>
-                  <label className="block text-xs font-medium text-slate-400">{label}</label>
+                  <div className="flex items-center justify-between gap-2">
+                    <label className="block text-xs font-medium text-slate-400">{label}</label>
+                    <div className="flex items-center gap-2">
+                      {key === 'welcomeBackgroundUrl' && form.welcomeBackgroundUrl && (
+                        <button
+                          type="button"
+                          onClick={() => void handleResetWelcomeBackground()}
+                          disabled={saving}
+                          className="inline-flex items-center gap-1 text-[11px] font-medium text-slate-400 hover:text-slate-200 disabled:opacity-50"
+                        >
+                          <RotateCcw className="h-3 w-3" />
+                          Latar Bawaan
+                        </button>
+                      )}
+                      <label className="inline-flex cursor-pointer items-center gap-1 rounded-md border border-slate-700 bg-slate-950 px-2.5 py-1 text-[11px] font-medium text-slate-200 transition-colors hover:border-indigo-500 hover:text-white">
+                        <ImagePlus className="h-3 w-3" />
+                        {uploadingField === key ? 'Mengunggah...' : 'Upload Gambar'}
+                        <input
+                          type="file"
+                          accept="image/png,image/jpeg,image/webp,image/gif"
+                          className="hidden"
+                          disabled={uploadingField !== null}
+                          onChange={(e) => void handleAssetFileChange(key, e)}
+                        />
+                      </label>
+                    </div>
+                  </div>
                   <input
-                    type="url"
+                    type="text"
                     value={form[key]}
                     onChange={(e) => setForm({ ...form, [key]: e.target.value })}
-                    placeholder="https://cdn.discordapp.com/..."
+                    placeholder="Upload gambar atau tempel URL HTTPS / Google Drive publik..."
                     className="mt-1 w-full rounded-lg border border-slate-800 bg-slate-950 px-3 py-2 font-mono text-xs text-slate-100 placeholder:text-slate-600 focus:border-indigo-500 focus:outline-none"
                   />
                 </div>
               ))}
+
+              <div className="rounded-lg border border-slate-800 bg-slate-950/70 p-3">
+                <div className="mb-2 flex items-center justify-between text-xs">
+                  <span className="font-medium text-slate-300">Pratinjau Live Welcome Banner</span>
+                  <span className="font-mono text-[11px] text-slate-500">735 × 250 px</span>
+                </div>
+                <img
+                  src={`/api/bot/welcome-preview?v=${previewVersion}`}
+                  alt="Pratinjau Welcome Banner"
+                  className="w-full rounded-md border border-slate-800 object-cover"
+                />
+              </div>
             </div>
 
             {feedback && (
@@ -489,12 +633,25 @@ export function ViennaStoreTab({ status, guildData, onRefresh }: ViennaStoreTabP
 
             <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
               <div>
-                <label className="block text-xs font-medium text-slate-300">URL Banner Gambar (Opsional)</label>
+                <div className="flex items-center justify-between gap-2">
+                  <label className="block text-xs font-medium text-slate-300">Banner Gambar (Opsional)</label>
+                  <label className="inline-flex cursor-pointer items-center gap-1 text-[11px] font-medium text-indigo-300 hover:text-indigo-200">
+                    <ImagePlus className="h-3 w-3" />
+                    {uploadingField === 'productImageUrl' ? 'Mengunggah...' : 'Upload'}
+                    <input
+                      type="file"
+                      accept="image/png,image/jpeg,image/webp,image/gif"
+                      className="hidden"
+                      disabled={uploadingField !== null}
+                      onChange={(e) => void handleAssetFileChange('productImageUrl', e)}
+                    />
+                  </label>
+                </div>
                 <input
-                  type="url"
+                  type="text"
                   value={productForm.imageUrl}
                   onChange={(e) => setProductForm({ ...productForm, imageUrl: e.target.value })}
-                  placeholder="https://cdn.discordapp.com/... atau Pinterest"
+                  placeholder="Upload gambar atau https://... / Pinterest"
                   className="mt-1.5 w-full rounded-lg border border-slate-800 bg-slate-950 px-3 py-2 font-mono text-xs text-slate-100 placeholder:text-slate-600 focus:border-indigo-500 focus:outline-none"
                 />
               </div>

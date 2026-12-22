@@ -382,5 +382,86 @@ export function buildViennaSlashCommands() {
       .setName('case')
       .setDescription('Lihat detail satu nomor kasus moderasi')
       .addIntegerOption((opt) => opt.setName('nomor').setDescription('Nomor kasus').setMinValue(1).setRequired(true)),
+
+    // Voice & Music Player commands
+    new SlashCommandBuilder()
+      .setName('join')
+      .setDescription('Ajak bot masuk ke voice channel tempat kamu berada atau yang dipilih')
+      .addChannelOption((opt) =>
+        opt
+          .setName('channel')
+          .setDescription('Voice channel tujuan (opsional)')
+          .addChannelTypes(ChannelType.GuildVoice, ChannelType.GuildStageVoice)
+          .setRequired(false)
+      ),
+
+    new SlashCommandBuilder()
+      .setName('leave')
+      .setDescription('Hentikan musik dan keluarkan bot dari voice channel'),
+
+    new SlashCommandBuilder()
+      .setName('play')
+      .setDescription('Putar lagu dari YouTube, Spotify, SoundCloud, link audio, atau judul lagu')
+      .addStringOption((opt) =>
+        opt
+          .setName('lagu')
+          .setDescription('Link YouTube/Spotify/SoundCloud/MP3 atau ketik judul lagu')
+          .setRequired(true)
+      ),
+
+    new SlashCommandBuilder()
+      .setName('pause')
+      .setDescription('Jeda lagu yang sedang diputar'),
+
+    new SlashCommandBuilder()
+      .setName('resume')
+      .setDescription('Lanjutkan pemutaran lagu yang dijeda'),
+
+    new SlashCommandBuilder()
+      .setName('skip')
+      .setDescription('Lewati ke lagu berikutnya di antrean'),
+
+    new SlashCommandBuilder()
+      .setName('stop')
+      .setDescription('Hentikan lagu dan kosongkan antrean (bot tetap di voice channel)'),
+
+    new SlashCommandBuilder()
+      .setName('queue')
+      .setDescription('Lihat lagu yang sedang diputar dan daftar antrean'),
+
+    new SlashCommandBuilder()
+      .setName('nowplaying')
+      .setDescription('Tampilkan info lagu yang sedang diputar dengan tombol kontrol'),
+
+    new SlashCommandBuilder()
+      .setName('volume')
+      .setDescription('Atur volume musik bot (1–150%)')
+      .addIntegerOption((opt) =>
+        opt
+          .setName('persen')
+          .setDescription('Level volume (1–150)')
+          .setMinValue(1)
+          .setMaxValue(150)
+          .setRequired(true)
+      ),
+
+    new SlashCommandBuilder()
+      .setName('loop')
+      .setDescription('Atur mode pengulangan lagu atau antrean')
+      .addStringOption((opt) =>
+        opt
+          .setName('mode')
+          .setDescription('Pilih mode loop')
+          .setRequired(true)
+          .addChoices(
+            { name: 'Mati (Off)', value: 'off' },
+            { name: 'Ulangi 1 Lagu', value: 'track' },
+            { name: 'Ulangi Semua Antrean', value: 'queue' }
+          )
+      ),
+
+    new SlashCommandBuilder()
+      .setName('shuffle')
+      .setDescription('Acak urutan lagu di antrean'),
   ];
 }

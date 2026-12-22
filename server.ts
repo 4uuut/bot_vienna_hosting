@@ -1,8 +1,9 @@
 import 'dotenv/config';
 import crypto from 'node:crypto';
+import fs from 'node:fs';
 import path from 'node:path';
 import express from 'express';
-import type { Request, Response } from 'express';
+import type { NextFunction, Request, Response } from 'express';
 import {
   ActivityType,
   ChannelType,
@@ -13,6 +14,7 @@ import {
   REST,
   Routes,
 } from 'discord.js';
+import type { GuildMember } from 'discord.js';
 import { buildViennaSlashCommands } from './bot/commands.ts';
 import {
   handleGuildMemberAdd,
@@ -24,15 +26,44 @@ import {
   syncGuildInviteCache,
 } from './bot/handlers.ts';
 import {
+  controlMusic,
+  destroyAllMusicSessions,
+  enqueueAndPlayTracks,
+  getMusicSnapshot,
+  isVoiceChannelValid,
+  joinGuildVoiceChannel,
+  leaveGuildVoice,
+  resolveMusicTracks,
+} from './bot/music.ts';
+import {
   DEFAULT_APPLICATION_ID,
   DEFAULT_GUILD_ID,
   ensureGuildData,
+  getImageCacheDir,
+  getUploadedAssetsDir,
   loadStore,
   saveStore,
 } from './bot/store.ts';
 import type { PersistedStore } from './bot/store.ts';
 import { applyDeclarativeUpdate, buildExportBundle } from './bot/importer.ts';
-import { isSafeHttpsUrl, resolveImageOrPinterestUrl } from './bot/utils.ts';
+import {
+  buildBridgeSnapshot,
+  ensureBridgeConfig,
+  getEffectiveSyncSecret,
+  pullFromVercel,
+  pushToVercel,
+  sanitizeBridgeStatus,
+  testVercelConnection,
+  triggerVercelDeployHook,
+  verifyBridgeSecret,
+} from './bot/bridge.ts';
+import {
+  fetchCachedImageAttachment,
+  isLocalUploadedAssetPath,
+  isSafeHttpsUrl,
+  renderWelcomeBannerBuffer,
+  resolveImageOrPinterestUrl,
+} from './bot/utils.ts';
 import type {
   ActivityKind,
   ActivityLogEntry,
@@ -182,6 +213,7 @@ async function destroyDiscordClient(): Promise<void> {
     clearTimeout(reconnectTimer);
     reconnectTimer = null;
   }
+  destroyAllMusicSessions();
   if (client) {
     try {
       client.removeAllListeners();
@@ -215,13 +247,19 @@ async function startDiscordBotInternal(useBasicIntentsOnly: boolean): Promise<vo
   privilegedIntentsFallback = useBasicIntentsOnly;
 
   const intents = useBasicIntentsOnly
-    ? [GatewayIntentBits.Guilds, GatewayIntentBits.GuildMessages, GatewayIntentBits.GuildInvites]
+    ? [
+        GatewayIntentBits.Guilds,
+        GatewayIntentBits.GuildMessages,
+        GatewayIntentBits.GuildInvites,
+        GatewayIntentBits.GuildVoiceStates,
+      ]
     : [
         GatewayIntentBits.Guilds,
         GatewayIntentBits.GuildMessages,
         GatewayIntentBits.MessageContent,
         GatewayIntentBits.GuildMembers,
         GatewayIntentBits.GuildInvites,
+        GatewayIntentBits.GuildVoiceStates,
       ];
 
   const nextClient = new Client({ intents });
@@ -350,14 +388,21 @@ function getGuildSummaries(): GuildSummary[] {
         (ch) =>
           ch.type === ChannelType.GuildText ||
           ch.type === ChannelType.GuildAnnouncement ||
-          ch.type === ChannelType.GuildCategory
+          ch.type === ChannelType.GuildCategory ||
+          ch.type === ChannelType.GuildVoice ||
+          ch.type === ChannelType.GuildStageVoice
       )
       .map((ch) => ({
         id: ch.id,
         name: ch.name,
-        type: ch.type === ChannelType.GuildCategory ? ('category' as const) : ('text' as const),
+        type:
+          ch.type === ChannelType.GuildCategory
+            ? ('category' as const)
+            : ch.type === ChannelType.GuildVoice || ch.type === ChannelType.GuildStageVoice
+              ? ('voice' as const)
+              : ('text' as const),
       }))
-      .slice(0, 60),
+      .slice(0, 80),
     roles: guild.roles.cache
       .filter((r) => r.id !== guild.roles.everyone.id)
       .map((r) => ({ id: r.id, name: r.name }))
@@ -418,8 +463,211 @@ function isSnowflakeOrEmpty(val: unknown): string | null {
   return /^\d{17,22}$/.test(trimmed) ? trimmed : null;
 }
 
+function clearWelcomeBgCache(): void {
+  try {
+    const cacheDir = getImageCacheDir();
+    if (!fs.existsSync(cacheDir)) return;
+    for (const file of fs.readdirSync(cacheDir)) {
+      if (file.startsWith('welcome-bg-')) {
+        const target = path.resolve(cacheDir, file);
+        if (target.startsWith(cacheDir + path.sep)) {
+          fs.unlinkSync(target);
+        }
+      }
+    }
+  } catch {
+    // Ignore cache cleanup errors
+  }
+}
+
+function detectImageExtensionFromMagic(buf: Buffer): 'png' | 'jpg' | 'gif' | 'webp' | null {
+  if (buf.length >= 8 && buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4e && buf[3] === 0x47) {
+    return 'png';
+  }
+  if (buf.length >= 3 && buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff) {
+    return 'jpg';
+  }
+  if (buf.length >= 6 && buf.subarray(0, 6).toString('ascii').startsWith('GIF8')) {
+    return 'gif';
+  }
+  if (
+    buf.length >= 12 &&
+    buf.subarray(0, 4).toString('ascii') === 'RIFF' &&
+    buf.subarray(8, 12).toString('ascii') === 'WEBP'
+  ) {
+    return 'webp';
+  }
+  return null;
+}
+
+function resolveRequestOrigin(req: Request): string | undefined {
+  const host = req.get('host');
+  if (!host) return undefined;
+  const proto = req.get('x-forwarded-proto')?.split(',')[0]?.trim() || req.protocol || 'https';
+  return `${proto}://${host}`;
+}
+
+function triggerAutoPushIfEnabled(): void {
+  const cfg = ensureBridgeConfig(store);
+  if (!cfg.enabled || !cfg.autoSyncOnChange) return;
+  const url = cfg.vercelAppUrl || (process.env.VERCEL_APP_URL ?? '').trim();
+  if (!isSafeHttpsUrl(url) || !getEffectiveSyncSecret(store)) return;
+  void pushToVercel(store, getPrimaryGuildId(), pushLog);
+}
+
 const app = express();
+
+// Scoped CORS for Vercel <-> AI Studio two-way bridge
+app.use(['/api/bridge', '/api/bot'], (req: Request, res: Response, next: NextFunction) => {
+  const origin = req.headers.origin;
+  const cfg = ensureBridgeConfig(store);
+  const rawVercelUrl = cfg.vercelAppUrl || (process.env.VERCEL_APP_URL ?? '').trim();
+  const parsedVercel = cfg.enabled && rawVercelUrl ? isSafeHttpsUrl(rawVercelUrl) : null;
+
+  if (origin && parsedVercel && origin === parsedVercel.origin) {
+    res.setHeader('Access-Control-Allow-Origin', parsedVercel.origin);
+    res.setHeader('Vary', 'Origin');
+    res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, PATCH, DELETE, OPTIONS');
+    res.setHeader('Access-Control-Allow-Headers', 'Content-Type, x-vienna-sync-secret');
+    if (req.method === 'OPTIONS') {
+      res.status(204).end();
+      return;
+    }
+  }
+  next();
+});
+
+// Route-level 10MB JSON limit specifically for direct asset uploads
+app.post('/api/bot/upload-asset', express.json({ limit: '10mb' }), (req: Request, res: Response) => {
+  const guildId = getPrimaryGuildId();
+  if (!guildId) {
+    res.status(400).json({ error: 'Belum ada Guild ID yang terdeteksi.' });
+    return;
+  }
+
+  const body = req.body as { field?: unknown; fileName?: unknown; dataUrl?: unknown };
+  const field = typeof body.field === 'string' ? body.field.trim() : '';
+  const allowedFields = new Set([
+    'welcomeBackgroundUrl',
+    'verifyBannerUrl',
+    'ticketBannerUrl',
+    'qrisImageUrl',
+    'paymentLogImageUrl',
+    'productImageUrl',
+  ]);
+  if (!allowedFields.has(field)) {
+    res.status(400).json({ error: 'Jenis aset upload tidak valid.' });
+    return;
+  }
+
+  const dataUrl = typeof body.dataUrl === 'string' ? body.dataUrl.trim() : '';
+  const match = dataUrl.match(/^data:image\/(png|jpeg|jpg|webp|gif);base64,([A-Za-z0-9+/=\s]+)$/i);
+  if (!match) {
+    res.status(400).json({ error: 'Format file tidak didukung. Gunakan gambar PNG, JPG, WEBP, atau GIF.' });
+    return;
+  }
+
+  const base64Clean = match[2].replace(/\s+/g, '');
+  const buf = Buffer.from(base64Clean, 'base64');
+  if (buf.byteLength === 0 || buf.byteLength > 6 * 1024 * 1024) {
+    res.status(400).json({ error: 'Ukuran gambar maksimal 6 MB.' });
+    return;
+  }
+
+  const detectedExt = detectImageExtensionFromMagic(buf);
+  if (!detectedExt) {
+    res.status(400).json({ error: 'Isi file bukan gambar PNG/JPG/WEBP/GIF yang valid.' });
+    return;
+  }
+
+  const uploadsDir = getUploadedAssetsDir();
+  if (!fs.existsSync(uploadsDir)) {
+    fs.mkdirSync(uploadsDir, { recursive: true });
+  }
+  const safeField = field.replace(/[^a-z0-9_-]/gi, '').toLowerCase();
+  const hash = crypto.createHash('sha1').update(buf).digest('hex').slice(0, 12);
+  const savedName = `${safeField}-${hash}.${detectedExt}`;
+  const targetPath = path.resolve(uploadsDir, savedName);
+  if (!targetPath.startsWith(uploadsDir + path.sep)) {
+    res.status(400).json({ error: 'Path penyimpanan tidak valid.' });
+    return;
+  }
+
+  fs.writeFileSync(targetPath, buf);
+  const publicPath = `/api/bot/assets/${savedName}`;
+  const gData = ensureGuildData(store, guildId);
+
+  if (field === 'welcomeBackgroundUrl') {
+    gData.welcomeBackgroundUrl = publicPath;
+    clearWelcomeBgCache();
+  } else if (field === 'verifyBannerUrl') {
+    gData.verifyBannerUrl = publicPath;
+  } else if (field === 'ticketBannerUrl') {
+    gData.ticketBannerUrl = publicPath;
+  } else if (field === 'qrisImageUrl') {
+    gData.qrisImageUrl = publicPath;
+  } else if (field === 'paymentLogImageUrl') {
+    gData.paymentLogImageUrl = publicPath;
+  }
+
+  saveStore(store);
+  pushLog('system', `Gambar ${field} diunggah ke dashboard`, savedName);
+  triggerAutoPushIfEnabled();
+  res.json({ url: publicPath, guildData: gData });
+});
+
 app.use(express.json({ limit: '256kb' }));
+
+app.get('/api/bot/assets/:fileName', (req: Request, res: Response) => {
+  const fileName = String(req.params.fileName ?? '').trim();
+  if (!/^[a-zA-Z0-9._-]{3,120}$/.test(fileName)) {
+    res.status(400).json({ error: 'Nama file aset tidak valid.' });
+    return;
+  }
+  const uploadsDir = getUploadedAssetsDir();
+  const resolved = path.resolve(uploadsDir, fileName);
+  if (!resolved.startsWith(uploadsDir + path.sep) || !fs.existsSync(resolved)) {
+    res.status(404).json({ error: 'File aset tidak ditemukan.' });
+    return;
+  }
+  const ext = path.extname(fileName).toLowerCase();
+  const contentType =
+    ext === '.jpg' || ext === '.jpeg'
+      ? 'image/jpeg'
+      : ext === '.gif'
+        ? 'image/gif'
+        : ext === '.webp'
+          ? 'image/webp'
+          : 'image/png';
+  res.setHeader('Content-Type', contentType);
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('Cache-Control', 'public, max-age=86400');
+  res.send(fs.readFileSync(resolved));
+});
+
+app.get('/api/bot/welcome-preview', async (_req: Request, res: Response) => {
+  const guildId = getPrimaryGuildId();
+  const gData = guildId ? ensureGuildData(store, guildId) : null;
+  const bgUrl = (process.env.WELCOME_BACKGROUND_URL ?? '').trim() || gData?.welcomeBackgroundUrl || '';
+  const mockMember = {
+    displayName: 'MemberBaru',
+    user: {
+      username: 'MemberBaru',
+      displayAvatarURL: () =>
+        client?.user?.displayAvatarURL({ extension: 'png', size: 256 }) ??
+        'https://cdn.discordapp.com/embed/avatars/0.png',
+    },
+  } as unknown as GuildMember;
+
+  try {
+    const png = await renderWelcomeBannerBuffer(mockMember, bgUrl);
+    res.setHeader('Content-Type', 'image/png');
+    res.setHeader('Cache-Control', 'no-store');
+    res.send(png);
+  } catch {
+    res.status(500).json({ error: 'Gagal merender pratinjau welcome banner.' });
+  }
+});
 
 app.get('/health', (_req: Request, res: Response) => {
   res.status(200).json({
@@ -432,7 +680,7 @@ app.get('/health', (_req: Request, res: Response) => {
   });
 });
 
-app.get('/api/bot/status', (_req: Request, res: Response) => {
+app.get('/api/bot/status', (req: Request, res: Response) => {
   const primaryGuildId = getPrimaryGuildId();
   const guildData: GuildViennaData | null = primaryGuildId
     ? ensureGuildData(store, primaryGuildId)
@@ -445,6 +693,7 @@ app.get('/api/bot/status', (_req: Request, res: Response) => {
     autoResponders: store.autoResponders,
     logs: activityLogs,
     guildData,
+    bridgeStatus: sanitizeBridgeStatus(store, resolveRequestOrigin(req)),
   });
 });
 
@@ -542,10 +791,11 @@ app.put('/api/bot/settings', (req: Request, res: Response) => {
   saveStore(store);
   applyBotPresence();
   pushLog('system', 'Konfigurasi bot diperbarui', `Prefix "${prefix}" · Status ${presenceStatus}`);
+  triggerAutoPushIfEnabled();
   res.json({ settings: store.settings, status: buildStatusSnapshot() });
 });
 
-app.put('/api/bot/vienna-config', (req: Request, res: Response) => {
+app.put('/api/bot/vienna-config', async (req: Request, res: Response) => {
   const guildId = getPrimaryGuildId();
   if (!guildId) {
     res.status(400).json({ error: 'Belum ada Guild ID yang terdeteksi.' });
@@ -596,6 +846,7 @@ app.put('/api/bot/vienna-config', (req: Request, res: Response) => {
     apply(valid);
   }
 
+  const prevWelcomeBg = gData.welcomeBackgroundUrl;
   const urlFields: Array<[string, string | undefined, (v: string) => void]> = [
     ['welcomeBackgroundUrl', body.welcomeBackgroundUrl, (v) => { gData.welcomeBackgroundUrl = v; }],
     ['verifyBannerUrl', body.verifyBannerUrl, (v) => { gData.verifyBannerUrl = v; }],
@@ -607,15 +858,48 @@ app.put('/api/bot/vienna-config', (req: Request, res: Response) => {
   for (const [name, rawUrl, apply] of urlFields) {
     if (rawUrl === undefined) continue;
     const trimmed = typeof rawUrl === 'string' ? rawUrl.trim() : '';
-    if (trimmed && !isSafeHttpsUrl(trimmed)) {
-      res.status(400).json({ error: `URL ${name} harus berupa tautan HTTPS publik yang valid.` });
+    if (!trimmed) {
+      apply('');
+      continue;
+    }
+    if (isLocalUploadedAssetPath(trimmed)) {
+      apply(trimmed);
+      continue;
+    }
+    if (!isSafeHttpsUrl(trimmed)) {
+      res.status(400).json({ error: `URL ${name} harus berupa tautan HTTPS publik yang valid atau gambar hasil upload.` });
+      return;
+    }
+    const resolved = await resolveImageOrPinterestUrl(trimmed);
+    if (!resolved.ok) {
+      res.status(400).json({ error: `${name}: ${resolved.error ?? 'URL gambar tidak dapat dimuat.'}` });
       return;
     }
     apply(trimmed);
   }
 
+  if (body.welcomeBackgroundUrl !== undefined && gData.welcomeBackgroundUrl !== prevWelcomeBg) {
+    clearWelcomeBgCache();
+    if (gData.welcomeBackgroundUrl) {
+      const warmed = await fetchCachedImageAttachment(
+        gData.welcomeBackgroundUrl,
+        'welcome-bg',
+        'welcome-bg'
+      );
+      if (!warmed) {
+        gData.welcomeBackgroundUrl = prevWelcomeBg;
+        res.status(400).json({
+          error:
+            'welcomeBackgroundUrl: Gambar background tidak dapat dimuat (link Discord CDN mungkin sudah kedaluwarsa atau terhapus). Gunakan link gambar baru atau unggah langsung lewat tombol Upload Gambar.',
+        });
+        return;
+      }
+    }
+  }
+
   saveStore(store);
   pushLog('system', 'Konfigurasi Vienna diperbarui', `Server ${guildId}`);
+  triggerAutoPushIfEnabled();
   res.json({ guildData: gData });
 });
 
@@ -725,6 +1009,7 @@ app.post('/api/bot/products', async (req: Request, res: Response) => {
     }
   }
 
+  triggerAutoPushIfEnabled();
   res.status(201).json({
     product,
     products: gData.products,
@@ -808,6 +1093,7 @@ app.put('/api/bot/products/:id', async (req: Request, res: Response) => {
       : existing.footer;
   existing.updatedAt = Date.now();
   saveStore(store);
+  triggerAutoPushIfEnabled();
 
   res.json({ product: existing, products: gData.products });
 });
@@ -875,6 +1161,7 @@ app.delete('/api/bot/products/:id', (req: Request, res: Response) => {
   const [removed] = gData.products.splice(idx, 1);
   saveStore(store);
   pushLog('system', `Produk "${removed.name}" [${removed.code}] dihapus`, 'Dihapus dari katalog');
+  triggerAutoPushIfEnabled();
   res.json({ products: gData.products });
 });
 
@@ -905,6 +1192,7 @@ app.put('/api/bot/automod', (req: Request, res: Response) => {
 
   saveStore(store);
   pushLog('mod', 'Pengaturan AutoMod diperbarui', `Server ${guildId}`);
+  triggerAutoPushIfEnabled();
   res.json({ autoMod: gData.autoMod });
 });
 
@@ -954,6 +1242,7 @@ app.post('/api/bot/commands', (req: Request, res: Response) => {
   store = { ...store, commands: [newCmd, ...store.commands] };
   saveStore(store);
   pushLog('system', `Command ${store.settings.prefix}${trigger} ditambahkan`, description);
+  triggerAutoPushIfEnabled();
   res.status(201).json({ command: newCmd, commands: store.commands });
 });
 
@@ -1002,6 +1291,7 @@ app.delete('/api/bot/commands/:id', (req: Request, res: Response) => {
   store = { ...store, commands: store.commands.filter((c) => c.id !== id) };
   saveStore(store);
   pushLog('system', `Command ${store.settings.prefix}${target.trigger} dihapus`, 'Dihapus dari daftar aktif');
+  triggerAutoPushIfEnabled();
   res.json({ commands: store.commands });
 });
 
@@ -1040,6 +1330,7 @@ app.post('/api/bot/responders', (req: Request, res: Response) => {
   store = { ...store, autoResponders: [rule, ...store.autoResponders] };
   saveStore(store);
   pushLog('system', `Auto-reply "${keyword}" ditambahkan`, `Mode ${matchType}`);
+  triggerAutoPushIfEnabled();
   res.status(201).json({ rule, autoResponders: store.autoResponders });
 });
 
@@ -1262,11 +1553,336 @@ app.post('/api/bot/import-update', async (req: Request, res: Response) => {
       `Update file ${fileName} diterapkan (${summary.format})`,
       `${summary.updatedSettingsCount} setting, ${summary.updatedGuildFieldsCount} field server, ${summary.upsertedCommandsCount} command, ${summary.upsertedRespondersCount} auto-reply`
     );
+    triggerAutoPushIfEnabled();
     res.json({ summary });
   } catch (err) {
     const msg = err instanceof Error ? err.message : 'Gagal memproses file update.';
     res.status(400).json({ error: msg });
   }
+});
+
+// ========================================
+// BRIDGE 2 ARAH (AI STUDIO <-> VERCEL)
+// ========================================
+
+app.get('/api/bridge/status', (req: Request, res: Response) => {
+  res.json({ bridgeStatus: sanitizeBridgeStatus(store, resolveRequestOrigin(req)) });
+});
+
+app.put('/api/bridge/config', (req: Request, res: Response) => {
+  const cfg = ensureBridgeConfig(store);
+  const body = req.body as Partial<{
+    enabled: boolean;
+    vercelAppUrl: string;
+    deployHookUrl: string;
+    autoSyncOnChange: boolean;
+    syncSecret: string;
+  }>;
+
+  if (typeof body.vercelAppUrl === 'string') {
+    const trimmed = body.vercelAppUrl.trim();
+    if (trimmed && !isSafeHttpsUrl(trimmed)) {
+      res.status(400).json({ error: 'URL Vercel harus berupa tautan HTTPS publik yang valid.' });
+      return;
+    }
+    cfg.vercelAppUrl = trimmed ? isSafeHttpsUrl(trimmed)!.origin : '';
+  }
+
+  if (typeof body.deployHookUrl === 'string') {
+    const trimmed = body.deployHookUrl.trim();
+    if (trimmed && !isSafeHttpsUrl(trimmed)) {
+      res.status(400).json({ error: 'Deploy Hook URL harus berupa tautan HTTPS publik yang valid.' });
+      return;
+    }
+    cfg.deployHookUrl = trimmed;
+  }
+
+  if (typeof body.enabled === 'boolean') {
+    cfg.enabled = body.enabled;
+  }
+  if (typeof body.autoSyncOnChange === 'boolean') {
+    cfg.autoSyncOnChange = body.autoSyncOnChange;
+  }
+  if (typeof body.syncSecret === 'string' && body.syncSecret.trim()) {
+    const secretVal = body.syncSecret.trim();
+    if (secretVal.length < 16 || secretVal.length > 128) {
+      res.status(400).json({ error: 'Sync Secret harus antara 16 hingga 128 karakter.' });
+      return;
+    }
+    cfg.syncSecret = secretVal;
+  }
+
+  saveStore(store);
+  pushLog('system', 'Konfigurasi koneksi AI Studio ↔ Vercel disimpan', cfg.vercelAppUrl || 'Belum diisi');
+  res.json({ bridgeStatus: sanitizeBridgeStatus(store, resolveRequestOrigin(req)) });
+});
+
+app.post('/api/bridge/rotate-secret', (req: Request, res: Response) => {
+  const cfg = ensureBridgeConfig(store);
+  const generated = crypto.randomBytes(24).toString('hex');
+  cfg.syncSecret = generated;
+  saveStore(store);
+  pushLog('system', 'Sync Secret baru dibuat untuk bridge Vercel', 'Salin ke VERCEL_SYNC_SECRET');
+  res.json({
+    syncSecret: generated,
+    bridgeStatus: sanitizeBridgeStatus(store, resolveRequestOrigin(req)),
+  });
+});
+
+app.post('/api/bridge/test', async (req: Request, res: Response) => {
+  const result = await testVercelConnection(store, pushLog);
+  res.status(result.ok ? 200 : 400).json({
+    ...result,
+    bridgeStatus: sanitizeBridgeStatus(store, resolveRequestOrigin(req)),
+  });
+});
+
+app.post('/api/bridge/push', async (req: Request, res: Response) => {
+  const result = await pushToVercel(store, getPrimaryGuildId(), pushLog);
+  res.status(result.ok ? 200 : 400).json({
+    ...result,
+    bridgeStatus: sanitizeBridgeStatus(store, resolveRequestOrigin(req)),
+  });
+});
+
+app.post('/api/bridge/pull', async (req: Request, res: Response) => {
+  const result = await pullFromVercel(store, getPrimaryGuildId(), pushLog);
+  if (result.ok && result.summary) {
+    applyBotPresence();
+    if (client?.isReady()) {
+      await refreshSavedPanelsOnStartup(client, runtimeCtx);
+    }
+  }
+  res.status(result.ok ? 200 : 400).json({
+    ...result,
+    bridgeStatus: sanitizeBridgeStatus(store, resolveRequestOrigin(req)),
+  });
+});
+
+app.post('/api/bridge/deploy', async (req: Request, res: Response) => {
+  const result = await triggerVercelDeployHook(store, pushLog);
+  res.status(result.ok ? 200 : 400).json({
+    ...result,
+    bridgeStatus: sanitizeBridgeStatus(store, resolveRequestOrigin(req)),
+  });
+});
+
+app.get('/api/bridge/webhook', (req: Request, res: Response) => {
+  const expected = getEffectiveSyncSecret(store);
+  const provided = req.get('x-vienna-sync-secret');
+  if (!verifyBridgeSecret(provided, expected)) {
+    res.status(401).json({ error: 'Secret sinkronisasi AI Studio ↔ Vercel tidak valid.' });
+    return;
+  }
+  const primaryGuildId = getPrimaryGuildId();
+  res.json({
+    ok: true,
+    source: 'aistudio',
+    botStatus: buildStatusSnapshot(),
+    snapshot: buildBridgeSnapshot(store, primaryGuildId),
+  });
+});
+
+app.post('/api/bridge/webhook', async (req: Request, res: Response) => {
+  const expected = getEffectiveSyncSecret(store);
+  const provided = req.get('x-vienna-sync-secret');
+  if (!verifyBridgeSecret(provided, expected)) {
+    res.status(401).json({ error: 'Secret sinkronisasi AI Studio ↔ Vercel tidak valid.' });
+    return;
+  }
+
+  const body = req.body as { action?: unknown; snapshot?: unknown; fileName?: unknown; content?: unknown };
+  const action = typeof body.action === 'string' ? body.action : 'push_to_aistudio';
+  const primaryGuildId = getPrimaryGuildId();
+
+  if (action === 'ping') {
+    res.json({ ok: true, source: 'aistudio', botState, connected: Boolean(client?.isReady()) });
+    return;
+  }
+
+  if (action === 'reconnect') {
+    await startDiscordBot(false);
+    res.json({ ok: true, status: buildStatusSnapshot() });
+    return;
+  }
+
+  try {
+    const fileName = typeof body.fileName === 'string' && body.fileName.trim() ? body.fileName.trim() : 'vercel-webhook.json';
+    const rawContent =
+      typeof body.content === 'string' && body.content.trim()
+        ? body.content
+        : body.snapshot && typeof body.snapshot === 'object'
+          ? JSON.stringify(body.snapshot)
+          : '';
+
+    if (!rawContent) {
+      res.json({
+        ok: true,
+        snapshot: buildBridgeSnapshot(store, primaryGuildId),
+      });
+      return;
+    }
+
+    const summary = applyDeclarativeUpdate(fileName, rawContent, store, primaryGuildId);
+    applyBotPresence();
+    if (client?.isReady()) {
+      await refreshSavedPanelsOnStartup(client, runtimeCtx);
+    }
+
+    const cfg = ensureBridgeConfig(store);
+    cfg.lastSyncAt = Date.now();
+    cfg.lastSyncDirection = 'pull';
+    cfg.lastSyncStatus = 'ok';
+    cfg.lastSyncMessage = `Webhook Vercel → AI Studio (${summary.updatedSettingsCount} setting, ${summary.updatedGuildFieldsCount} field)`;
+    saveStore(store);
+
+    pushLog('system', 'Sinkronisasi masuk Vercel → AI Studio berhasil', cfg.lastSyncMessage);
+    res.json({
+      ok: true,
+      summary,
+      snapshot: buildBridgeSnapshot(store, primaryGuildId),
+    });
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : 'Gagal memproses webhook dari Vercel.';
+    res.status(400).json({ error: msg });
+  }
+});
+
+// Voice & Music Player REST routes
+app.get('/api/bot/music/status', (_req: Request, res: Response) => {
+  const guildId = getPrimaryGuildId();
+  res.json(getMusicSnapshot(guildId));
+});
+
+app.post('/api/bot/music/join', async (req: Request, res: Response) => {
+  if (!client?.isReady()) {
+    res.status(503).json({ error: 'Bot Discord belum online.' });
+    return;
+  }
+  const guildId = getPrimaryGuildId();
+  const guild = client.guilds.cache.get(guildId);
+  if (!guild) {
+    res.status(404).json({ error: 'Server Discord utama tidak ditemukan.' });
+    return;
+  }
+  const channelId = isSnowflakeOrEmpty((req.body as { channelId?: unknown })?.channelId);
+  if (!channelId) {
+    res.status(400).json({ error: 'Pilih voice channel Discord yang valid terlebih dahulu.' });
+    return;
+  }
+  const channel = guild.channels.cache.get(channelId);
+  if (!channel || !isVoiceChannelValid(channel)) {
+    res.status(400).json({ error: 'Channel yang dipilih bukan voice/stage channel yang valid.' });
+    return;
+  }
+  try {
+    await joinGuildVoiceChannel(guild, channel, {
+      onLog: (s, d) => pushLog('music', s, d),
+    });
+    res.json({ ok: true, message: `Bot bergabung ke #${channel.name}.`, snapshot: getMusicSnapshot(guildId) });
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : 'Gagal bergabung ke voice channel.';
+    res.status(500).json({ error: msg });
+  }
+});
+
+app.post('/api/bot/music/leave', (_req: Request, res: Response) => {
+  const guildId = getPrimaryGuildId();
+  const left = leaveGuildVoice(guildId);
+  if (left) {
+    pushLog('music', 'Leave voice channel dari Dashboard', guildId);
+  }
+  res.json({
+    ok: true,
+    message: left ? 'Bot keluar dari voice channel.' : 'Bot sedang tidak berada di voice channel.',
+    snapshot: getMusicSnapshot(guildId),
+  });
+});
+
+app.post('/api/bot/music/play', async (req: Request, res: Response) => {
+  if (!client?.isReady()) {
+    res.status(503).json({ error: 'Bot Discord belum online.' });
+    return;
+  }
+  const guildId = getPrimaryGuildId();
+  const guild = client.guilds.cache.get(guildId);
+  if (!guild) {
+    res.status(404).json({ error: 'Server Discord utama tidak ditemukan.' });
+    return;
+  }
+  const body = req.body as { query?: unknown; channelId?: unknown };
+  const query = typeof body.query === 'string' ? body.query.trim().slice(0, 500) : '';
+  if (!query) {
+    res.status(400).json({ error: 'Masukkan link YouTube, Spotify, SoundCloud, audio langsung, atau judul lagu.' });
+    return;
+  }
+
+  const currentSnap = getMusicSnapshot(guildId);
+  const requestedChannelId =
+    body.channelId !== undefined ? isSnowflakeOrEmpty(body.channelId) : currentSnap.voiceChannelId;
+  const targetChannelId = requestedChannelId || currentSnap.voiceChannelId;
+  if (!targetChannelId) {
+    res.status(400).json({ error: 'Pilih voice channel tujuan terlebih dahulu.' });
+    return;
+  }
+  const voiceChannel = guild.channels.cache.get(targetChannelId);
+  if (!voiceChannel || !isVoiceChannelValid(voiceChannel)) {
+    res.status(400).json({ error: 'Channel yang dipilih bukan voice/stage channel yang valid.' });
+    return;
+  }
+
+  try {
+    const tracks = await resolveMusicTracks(query, 'Dashboard Admin');
+    const { added, startedNow } = await enqueueAndPlayTracks(guild, voiceChannel, tracks, {
+      onLog: (s, d) => pushLog('music', s, d),
+    });
+    res.json({
+      ok: true,
+      added,
+      startedNow,
+      message:
+        added > 1
+          ? `Berhasil menambahkan ${added} lagu dari playlist ke antrean.`
+          : startedNow
+            ? `Mulai memutar ${tracks[0].title}`
+            : `Ditambahkan ke antrean: ${tracks[0].title}`,
+      snapshot: getMusicSnapshot(guildId),
+    });
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : 'Gagal memuat lagu tersebut.';
+    res.status(400).json({ error: msg });
+  }
+});
+
+app.post('/api/bot/music/control', (req: Request, res: Response) => {
+  const guildId = getPrimaryGuildId();
+  const body = req.body as { action?: unknown; value?: unknown; index?: unknown };
+  const validActions = new Set([
+    'pause',
+    'resume',
+    'toggle',
+    'skip',
+    'stop',
+    'shuffle',
+    'loop',
+    'volume',
+    'remove',
+  ]);
+  const action = typeof body.action === 'string' ? body.action : '';
+  if (!validActions.has(action)) {
+    res.status(400).json({ error: 'Aksi kontrol musik tidak valid.' });
+    return;
+  }
+  const value =
+    typeof body.value === 'string' || typeof body.value === 'number' ? body.value : undefined;
+  const index = typeof body.index === 'number' ? body.index : undefined;
+  const result = controlMusic(
+    guildId,
+    action as 'pause' | 'resume' | 'toggle' | 'skip' | 'stop' | 'shuffle' | 'loop' | 'volume' | 'remove',
+    value,
+    index
+  );
+  res.status(result.ok ? 200 : 400).json(result);
 });
 
 let selfPingTimer: ReturnType<typeof setInterval> | null = null;

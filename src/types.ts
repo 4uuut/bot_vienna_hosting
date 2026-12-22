@@ -20,6 +20,7 @@ export type LogCategory =
   | 'payment'
   | 'verify'
   | 'mod'
+  | 'music'
   | 'system'
   | 'error';
 
@@ -32,7 +33,7 @@ export type AutoModRuleKey = 'antiSpam' | 'antiLink' | 'mentionSpam' | 'inviteFi
 export interface GuildChannelSummary {
   id: string;
   name: string;
-  type: 'text' | 'category';
+  type: 'text' | 'category' | 'voice';
 }
 
 export interface GuildRoleSummary {
@@ -229,6 +230,63 @@ export interface BotStatusSnapshot {
   primaryGuildId: string;
 }
 
+export interface VercelBridgeConfig {
+  enabled: boolean;
+  vercelAppUrl: string;
+  deployHookUrl: string;
+  autoSyncOnChange: boolean;
+  syncSecret: string;
+  lastSyncAt: number | null;
+  lastSyncDirection: 'push' | 'pull' | 'deploy' | 'test' | null;
+  lastSyncStatus: 'ok' | 'error' | null;
+  lastSyncMessage: string | null;
+}
+
+export interface VercelBridgeStatus {
+  enabled: boolean;
+  vercelAppUrl: string;
+  hasDeployHook: boolean;
+  deployHookHint: string | null;
+  autoSyncOnChange: boolean;
+  hasSyncSecret: boolean;
+  syncSecretHint: string | null;
+  secretSource: 'env' | 'store' | 'none';
+  aiStudioUrl: string;
+  lastSyncAt: number | null;
+  lastSyncDirection: 'push' | 'pull' | 'deploy' | 'test' | null;
+  lastSyncStatus: 'ok' | 'error' | null;
+  lastSyncMessage: string | null;
+}
+
+export type MusicLoopMode = 'off' | 'track' | 'queue';
+
+export type MusicSourceKind = 'youtube' | 'spotify' | 'soundcloud' | 'direct' | 'other';
+
+export interface MusicTrackSummary {
+  id: string;
+  title: string;
+  artist: string;
+  url: string;
+  source: MusicSourceKind;
+  durationSec: number | null;
+  durationFormatted: string;
+  thumbnailUrl: string | null;
+  requestedBy: string;
+}
+
+export interface MusicGuildSnapshot {
+  guildId: string;
+  connected: boolean;
+  voiceChannelId: string | null;
+  voiceChannelName: string | null;
+  state: 'idle' | 'playing' | 'paused' | 'buffering';
+  volume: number;
+  loopMode: MusicLoopMode;
+  nowPlaying: MusicTrackSummary | null;
+  queue: MusicTrackSummary[];
+  lastError: string | null;
+}
+
 export interface DashboardPayload {
   status: BotStatusSnapshot;
   settings: BotSettings;
@@ -236,4 +294,5 @@ export interface DashboardPayload {
   autoResponders: AutoResponderRule[];
   logs: ActivityLogEntry[];
   guildData: GuildViennaData | null;
+  bridgeStatus?: VercelBridgeStatus;
 }

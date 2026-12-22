@@ -4,7 +4,7 @@ import path from 'node:path';
 import { createCanvas, loadImage } from '@napi-rs/canvas';
 import { AttachmentBuilder, PermissionFlagsBits } from 'discord.js';
 import type { Client, Guild, GuildMember } from 'discord.js';
-import { getImageCacheDir } from './store.ts';
+import { getImageCacheDir, getUploadedAssetsDir } from './store.ts';
 import type { GuildViennaData } from '../src/types.ts';
 
 const PRIVATE_HOST_PATTERNS = [
@@ -34,6 +34,33 @@ export function isSafeHttpsUrl(raw: string): URL | null {
   } catch {
     return null;
   }
+}
+
+export function isLocalUploadedAssetPath(raw: string): string | null {
+  const trimmed = raw.trim();
+  const match = trimmed.match(/^\/api\/bot\/assets\/([a-zA-Z0-9._-]{3,120})$/);
+  return match ? match[1] : null;
+}
+
+export function extractGoogleDriveFileId(rawUrl: string): string | null {
+  const parsed = isSafeHttpsUrl(rawUrl);
+  if (!parsed) return null;
+  const host = parsed.hostname.toLowerCase();
+  if (
+    host !== 'drive.google.com' &&
+    host !== 'docs.google.com' &&
+    host !== 'lh3.googleusercontent.com' &&
+    host !== 'drive.usercontent.google.com'
+  ) {
+    return null;
+  }
+  const pathMatch =
+    parsed.pathname.match(/\/file\/d\/([a-zA-Z0-9_-]{10,})/) ??
+    parsed.pathname.match(/^\/d\/([a-zA-Z0-9_-]{10,})/);
+  if (pathMatch?.[1]) return pathMatch[1];
+  const queryId = parsed.searchParams.get('id');
+  if (queryId && /^[a-zA-Z0-9_-]{10,}$/.test(queryId)) return queryId;
+  return null;
 }
 
 export function isAllowedDiscordCdnUrl(raw: string): boolean {
@@ -91,6 +118,12 @@ export async function resolveImageOrPinterestUrl(raw: string): Promise<{
   if (!trimmed) {
     return { ok: true, imageUrl: null, sourceUrl: null, isPinterest: false };
   }
+
+  const localAssetName = isLocalUploadedAssetPath(trimmed);
+  if (localAssetName) {
+    return { ok: true, imageUrl: trimmed, sourceUrl: trimmed, isPinterest: false };
+  }
+
   const parsed = isSafeHttpsUrl(trimmed);
   if (!parsed) {
     return {
@@ -99,6 +132,43 @@ export async function resolveImageOrPinterestUrl(raw: string): Promise<{
       sourceUrl: null,
       isPinterest: false,
       error: 'URL gambar harus menggunakan HTTPS publik yang valid.',
+    };
+  }
+
+  const driveId = extractGoogleDriveFileId(trimmed);
+  if (driveId) {
+    const candidates = [
+      `https://lh3.googleusercontent.com/d/${driveId}=w1600`,
+      `https://drive.google.com/thumbnail?id=${driveId}&sz=w1600`,
+      `https://drive.usercontent.google.com/download?id=${driveId}&export=view`,
+    ];
+    for (const candidateUrl of candidates) {
+      try {
+        const res = await fetch(candidateUrl, {
+          redirect: 'follow',
+          signal: AbortSignal.timeout(5000),
+        });
+        const ct = (res.headers.get('content-type') ?? '').toLowerCase();
+        await res.body?.cancel().catch(() => undefined);
+        if (res.ok && ct.startsWith('image/')) {
+          return {
+            ok: true,
+            imageUrl: candidateUrl,
+            sourceUrl: trimmed,
+            isPinterest: false,
+          };
+        }
+      } catch {
+        // Try next candidate
+      }
+    }
+    return {
+      ok: false,
+      imageUrl: null,
+      sourceUrl: trimmed,
+      isPinterest: false,
+      error:
+        'Link Google Drive tidak dapat dimuat sebagai gambar. Pastikan akses Google Drive diubah ke "Siapa saja yang memiliki link" (Anyone with the link) atau upload file gambar langsung di dashboard.',
     };
   }
 
@@ -189,7 +259,7 @@ export async function resolveImageOrPinterestUrl(raw: string): Promise<{
       imageUrl: null,
       sourceUrl: null,
       isPinterest: false,
-      error: 'URL langsung harus berakhiran .png, .jpg, .webp, .avif, atau .gif (bukan halaman web biasa).',
+      error: 'URL langsung harus berakhiran .png, .jpg, .webp, .avif, atau .gif (atau link Pinterest / Google Drive publik).',
     };
   }
 
@@ -201,12 +271,52 @@ export async function resolveImageOrPinterestUrl(raw: string): Promise<{
   };
 }
 
+export async function refreshDiscordCdnUrl(rawUrl: string): Promise<string | null> {
+  if (!isAllowedDiscordCdnUrl(rawUrl)) return null;
+  const token = (process.env.DISCORD_BOT_TOKEN || process.env.DISCORD_TOKEN || '').trim();
+  if (!token) return null;
+
+  try {
+    const res = await fetch('https://discord.com/api/v10/attachments/refresh-urls', {
+      method: 'POST',
+      headers: {
+        Authorization: `Bot ${token}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ attachment_urls: [rawUrl.trim()] }),
+      signal: AbortSignal.timeout(5000),
+    });
+    if (!res.ok) return null;
+    const data = (await res.json()) as {
+      refreshed_urls?: Array<{ original?: string; refreshed?: string }>;
+    };
+    const refreshed = data.refreshed_urls?.[0]?.refreshed?.trim();
+    if (!refreshed || !isAllowedDiscordCdnUrl(refreshed)) return null;
+    return refreshed;
+  } catch {
+    return null;
+  }
+}
+
 export async function fetchCachedImageAttachment(
   rawUrl: string,
   cachePrefix: string,
   fallbackBaseName: string,
   options?: { strictSizeError?: boolean }
 ): Promise<AttachmentBuilder | null> {
+  const localAssetName = isLocalUploadedAssetPath(rawUrl);
+  if (localAssetName) {
+    const uploadsDir = getUploadedAssetsDir();
+    const resolvedUploadPath = path.resolve(uploadsDir, localAssetName);
+    if (resolvedUploadPath.startsWith(uploadsDir + path.sep) && fs.existsSync(resolvedUploadPath)) {
+      const ext = path.extname(localAssetName).replace('.', '') || 'png';
+      const buf = fs.readFileSync(resolvedUploadPath);
+      if (buf.byteLength > 0) {
+        return new AttachmentBuilder(buf, { name: `${fallbackBaseName}.${ext}` });
+      }
+    }
+  }
+
   const resolved = await resolveImageOrPinterestUrl(rawUrl);
   const urlToFetch = resolved.ok ? resolved.imageUrl : null;
   const cacheDir = getImageCacheDir();
@@ -215,28 +325,45 @@ export async function fetchCachedImageAttachment(
   }
 
   const safePrefix = cachePrefix.replace(/[^a-z0-9_-]/gi, '_');
+  const targetHash = urlToFetch
+    ? crypto.createHash('sha1').update(urlToFetch).digest('hex').slice(0, 10)
+    : null;
+
+  const tryDownloadAndCache = async (fetchTarget: string): Promise<AttachmentBuilder | null> => {
+    const res = await fetch(fetchTarget, { signal: AbortSignal.timeout(7000) });
+    const contentType = (res.headers.get('content-type') ?? '').toLowerCase();
+    if (!res.ok || !(contentType.startsWith('image/') || contentType === '' || contentType.includes('octet-stream'))) {
+      return null;
+    }
+    const ext = contentType.includes('gif')
+      ? 'gif'
+      : contentType.includes('webp')
+        ? 'webp'
+        : contentType.includes('jpeg') || contentType.includes('jpg')
+          ? 'jpg'
+          : 'png';
+    const buf = await readResponseBufferWithLimit(res, 8 * 1024 * 1024);
+    if (buf.byteLength <= 0) return null;
+
+    const hash = targetHash ?? crypto.createHash('sha1').update(fetchTarget).digest('hex').slice(0, 10);
+    const fileName = `${safePrefix}-${hash}.${ext}`;
+    const filePath = path.resolve(cacheDir, fileName);
+    if (filePath.startsWith(cacheDir + path.sep)) {
+      fs.writeFileSync(filePath, buf);
+    }
+    return new AttachmentBuilder(buf, { name: `${fallbackBaseName}.${ext}` });
+  };
 
   if (urlToFetch) {
     try {
-      const res = await fetch(urlToFetch, { signal: AbortSignal.timeout(7000) });
-      if (res.ok) {
-        const contentType = (res.headers.get('content-type') ?? '').toLowerCase();
-        const ext = contentType.includes('gif')
-          ? 'gif'
-          : contentType.includes('webp')
-            ? 'webp'
-            : contentType.includes('jpeg') || contentType.includes('jpg')
-              ? 'jpg'
-              : 'png';
-        const buf = await readResponseBufferWithLimit(res, 8 * 1024 * 1024);
-        if (buf.byteLength > 0) {
-          const hash = crypto.createHash('sha1').update(urlToFetch).digest('hex').slice(0, 10);
-          const fileName = `${safePrefix}-${hash}.${ext}`;
-          const filePath = path.resolve(cacheDir, fileName);
-          if (filePath.startsWith(cacheDir + path.sep)) {
-            fs.writeFileSync(filePath, buf);
-          }
-          return new AttachmentBuilder(buf, { name: `${fallbackBaseName}.${ext}` });
+      const direct = await tryDownloadAndCache(urlToFetch);
+      if (direct) return direct;
+
+      if (isAllowedDiscordCdnUrl(urlToFetch)) {
+        const refreshedUrl = await refreshDiscordCdnUrl(urlToFetch);
+        if (refreshedUrl) {
+          const refreshedAtt = await tryDownloadAndCache(refreshedUrl);
+          if (refreshedAtt) return refreshedAtt;
         }
       }
     } catch (err) {
@@ -250,7 +377,8 @@ export async function fetchCachedImageAttachment(
   try {
     const files = fs.readdirSync(cacheDir).filter((f) => f.startsWith(`${safePrefix}-`));
     if (files.length > 0) {
-      const latest = files[files.length - 1];
+      const exact = targetHash ? files.find((f) => f.startsWith(`${safePrefix}-${targetHash}.`)) : undefined;
+      const latest = exact ?? files[files.length - 1];
       const filePath = path.resolve(cacheDir, latest);
       if (filePath.startsWith(cacheDir + path.sep)) {
         const ext = path.extname(latest).replace('.', '') || 'png';
@@ -263,6 +391,76 @@ export async function fetchCachedImageAttachment(
   }
 
   return null;
+}
+
+function drawScenicWelcomeBackground(
+  ctx: ReturnType<ReturnType<typeof createCanvas>['getContext']>,
+  width: number,
+  height: number
+): void {
+  // Golden-hour forest meadow & sunlit garden pond aesthetic (permanent non-expiring fallback)
+  const skyGrad = ctx.createLinearGradient(0, 0, 0, height);
+  skyGrad.addColorStop(0, '#5a8f3b');
+  skyGrad.addColorStop(0.45, '#3b7a2a');
+  skyGrad.addColorStop(1, '#1e4a1f');
+  ctx.fillStyle = skyGrad;
+  ctx.fillRect(0, 0, width, height);
+
+  // Soft golden sunbeam glow on top right
+  const sunGlow = ctx.createRadialGradient(width * 0.78, 22, 10, width * 0.78, 22, 260);
+  sunGlow.addColorStop(0, 'rgba(255, 224, 130, 0.45)');
+  sunGlow.addColorStop(0.5, 'rgba(255, 193, 7, 0.14)');
+  sunGlow.addColorStop(1, 'rgba(0, 0, 0, 0)');
+  ctx.fillStyle = sunGlow;
+  ctx.fillRect(0, 0, width, height);
+
+  // Rolling meadow hills
+  ctx.fillStyle = '#2e6b27';
+  ctx.beginPath();
+  ctx.moveTo(0, 140);
+  ctx.quadraticCurveTo(width * 0.25, 95, width * 0.55, 132);
+  ctx.quadraticCurveTo(width * 0.82, 165, width, 118);
+  ctx.lineTo(width, height);
+  ctx.lineTo(0, height);
+  ctx.closePath();
+  ctx.fill();
+
+  // Foreground lush grass bank
+  const grassGrad = ctx.createLinearGradient(0, 145, 0, height);
+  grassGrad.addColorStop(0, '#3e842c');
+  grassGrad.addColorStop(1, '#1f4e1a');
+  ctx.fillStyle = grassGrad;
+  ctx.fillRect(0, 152, width, height - 152);
+
+  // Shimmering reflective garden pond in center-right
+  const pondGrad = ctx.createLinearGradient(width * 0.28, 165, width * 0.72, height);
+  pondGrad.addColorStop(0, '#2a6f8c');
+  pondGrad.addColorStop(0.6, '#3988a8');
+  pondGrad.addColorStop(1, '#1c4d66');
+  ctx.fillStyle = pondGrad;
+  ctx.beginPath();
+  ctx.ellipse(width * 0.52, 218, 210, 48, 0, 0, Math.PI * 2);
+  ctx.fill();
+
+  ctx.strokeStyle = 'rgba(186, 230, 253, 0.35)';
+  ctx.lineWidth = 2;
+  ctx.beginPath();
+  ctx.ellipse(width * 0.52, 214, 150, 24, 0, 0, Math.PI);
+  ctx.stroke();
+
+  // Colorful meadow blossoms scattered around the pond and hills
+  const flowerColors = ['#ef4444', '#facc15', '#f97316', '#e879f9', '#f8fafc', '#fb7185'];
+  for (let i = 0; i < 64; i++) {
+    const px = ((i * 97 + 31) % (width - 24)) + 12;
+    const py = 128 + ((i * 53 + 17) % 112);
+    const insidePond = Math.pow((px - width * 0.52) / 195, 2) + Math.pow((py - 218) / 42, 2) < 1;
+    if (insidePond) continue;
+    const color = flowerColors[i % flowerColors.length];
+    ctx.fillStyle = color;
+    ctx.beginPath();
+    ctx.arc(px, py, (i % 3) + 2.2, 0, Math.PI * 2);
+    ctx.fill();
+  }
 }
 
 export async function renderWelcomeBannerBuffer(
@@ -292,11 +490,7 @@ export async function renderWelcomeBannerBuffer(
   }
 
   if (!bgLoaded) {
-    const grad = ctx.createLinearGradient(0, 0, width, height);
-    grad.addColorStop(0, '#101B2A');
-    grad.addColorStop(1, '#34495B');
-    ctx.fillStyle = grad;
-    ctx.fillRect(0, 0, width, height);
+    drawScenicWelcomeBackground(ctx, width, height);
   }
 
   ctx.fillStyle = 'rgba(5, 13, 24, 0.22)';
@@ -341,8 +535,12 @@ export async function renderWelcomeBannerBuffer(
   ctx.arc(avatarX, avatarY, avatarR + 3, 0, Math.PI * 2);
   ctx.stroke();
 
+  ctx.save();
   ctx.textAlign = 'center';
   ctx.textBaseline = 'alphabetic';
+  ctx.shadowColor = 'rgba(0, 0, 0, 0.7)';
+  ctx.shadowBlur = 8;
+  ctx.shadowOffsetY = 2;
   ctx.fillStyle = '#FFFFFF';
   ctx.font = '900 42px sans-serif';
   ctx.fillText('WELCOME', avatarX, 184, 430);
@@ -351,6 +549,7 @@ export async function renderWelcomeBannerBuffer(
   ctx.font = '700 18px sans-serif';
   const displayName = (member.displayName || member.user.username).slice(0, 32);
   ctx.fillText(displayName, avatarX, 207, 600);
+  ctx.restore();
 
   return canvas.toBuffer('image/png');
 }

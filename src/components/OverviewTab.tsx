@@ -334,6 +334,8 @@ export function OverviewTab({
                         <span className="text-sky-300">Verifikasi</span>
                       ) : entry.type === 'mod' ? (
                         <span className="text-amber-400">Moderasi</span>
+                      ) : entry.type === 'music' ? (
+                        <span className="text-fuchsia-300">Musik</span>
                       ) : (
                         <span className="text-slate-300">Sistem</span>
                       )}

@@ -25,12 +25,24 @@ import {
   renderInviterText,
   renderWelcomeText,
 } from '../bot/handlers.ts';
-import { applyDeclarativeUpdate } from '../bot/importer.ts';
+import { applyDeclarativeUpdate, buildExportBundle } from '../bot/importer.ts';
+import { sanitizeBridgeStatus, verifyBridgeSecret } from '../bot/bridge.ts';
 import { DEFAULT_STORE, ensureGuildData, loadStore, saveStore } from '../bot/store.ts';
 import type { PersistedStore } from '../bot/store.ts';
 import {
+  buildMusicControlRows,
+  buildNowPlayingEmbed,
+  buildQueueEmbed,
+  controlMusic,
+  detectMusicQueryKind,
+  formatSeconds,
+  getMusicSnapshot,
+  parseSpotifyEmbedHtml,
+} from '../bot/music.ts';
+import {
   fetchCachedImageAttachment,
   isAllowedDiscordCdnUrl,
+  isSafeHttpsUrl,
   renderWelcomeBannerBuffer,
   resolveCustomEmojiShortcodes,
   resolveImageOrPinterestUrl,
@@ -1485,6 +1497,292 @@ test('manual product publishes to chosen channel, Buy auto-creates format + QRIS
   assert.equal(gData.invoices.length, 1);
 });
 
+test('handleGuildMemberAdd prevents duplicate welcomes across concurrent events or recent channel messages', async (t) => {
+  const previousFetch = global.fetch;
+  const pixel = createCanvas(2, 2).toBuffer('image/png');
+  global.fetch = async () => new Response(new Uint8Array(pixel), { headers: { 'content-type': 'image/png' } });
+  t.after(() => {
+    global.fetch = previousFetch;
+  });
 
+  const ctx = createRuntimeContext();
+  const client = makeMockClient();
+  const guild = makeMockGuild('guild-welcome-dedup');
+  const gData = ensureGuildData(ctx.getStore(), guild.id);
+  gData.welcomeChannelId = 'welcome-dedup-ch';
+  gData.welcomeBackgroundUrl = '';
+
+  const sentMessages: Array<{ id: string; createdTimestamp: number; author: { id: string }; content: string }> = [];
+  guild.channels.cache.set('welcome-dedup-ch', {
+    id: 'welcome-dedup-ch',
+    name: 'welcome',
+    isTextBased: () => true,
+    messages: {
+      fetch: async () => new Map(sentMessages.map((m) => [m.id, m])),
+    },
+    send: async (payload: Record<string, unknown>) => {
+      const msg = {
+        id: `w-msg-${sentMessages.length + 1}`,
+        createdTimestamp: Date.now(),
+        author: { id: client.user.id },
+        content: String(payload.content ?? ''),
+      };
+      sentMessages.push(msg);
+      return msg;
+    },
+  });
+
+  const memberA = {
+    id: 'dedup-user-a',
+    displayName: 'Ndut',
+    guild,
+    user: { id: 'dedup-user-a', username: 'ndut', tag: 'ndut#0001', displayAvatarURL: () => 'https://cdn.example/a.png' },
+  };
+  await Promise.all([
+    handleGuildMemberAdd(client as never, memberA as never, ctx),
+    handleGuildMemberAdd(client as never, memberA as never, ctx),
+  ]);
+  assert.equal(sentMessages.length, 1);
+
+  sentMessages.push({
+    id: 'external-bot-msg',
+    createdTimestamp: Date.now(),
+    author: { id: client.user.id },
+    content: '**𝑾𝒆𝒍𝒄𝒐𝒎𝒆, <@dedup-user-b>!**\n**To the Royal House Vallencourt.**',
+  });
+  const memberB = {
+    id: 'dedup-user-b',
+    displayName: 'OtherUser',
+    guild,
+    user: { id: 'dedup-user-b', username: 'other', tag: 'other#0001', displayAvatarURL: () => 'https://cdn.example/b.png' },
+  };
+  await handleGuildMemberAdd(client as never, memberB as never, ctx);
+  assert.equal(sentMessages.length, 2);
+});
+
+test('Google Drive public link resolves to direct image, private HTML returns helpful error, and scenic welcome renders 735x250', async (t) => {
+  const previousFetch = global.fetch;
+  t.after(() => {
+    global.fetch = previousFetch;
+  });
+
+  global.fetch = async (input: string | URL | Request) => {
+    const url = String(input);
+    if (url.includes('PUBLIC_DRIVE_ID')) {
+      return new Response('', { headers: { 'content-type': 'image/png' } });
+    }
+    return new Response('<html>Sign in</html>', { headers: { 'content-type': 'text/html; charset=utf-8' } });
+  };
+
+  const okDrive = await resolveImageOrPinterestUrl('https://drive.google.com/file/d/PUBLIC_DRIVE_ID_12345/view?usp=drive_link');
+  assert.equal(okDrive.ok, true);
+  assert.match(String(okDrive.imageUrl), /lh3\.googleusercontent\.com\/d\/PUBLIC_DRIVE_ID_12345/);
+
+  const privateDrive = await resolveImageOrPinterestUrl('https://drive.google.com/file/d/PRIVATE_DRIVE_ID_123/view?usp=drive_link');
+  assert.equal(privateDrive.ok, false);
+  assert.match(String(privateDrive.error), /Siapa saja yang memiliki link|Anyone with the link/i);
+
+  const pixel = createCanvas(2, 2).toBuffer('image/png');
+  global.fetch = async () => new Response(new Uint8Array(pixel), { headers: { 'content-type': 'image/png' } });
+  const scenicBuf = await renderWelcomeBannerBuffer(
+    {
+      displayName: 'Ndut Sipetani',
+      user: { username: 'ciikooo_', displayAvatarURL: () => 'https://cdn.example/avatar.png' },
+    } as never,
+    ''
+  );
+  const img = await loadImage(scenicBuf);
+  assert.equal(img.width, 735);
+  assert.equal(img.height, 250);
+});
+
+test('Vercel two-way bridge verifies secrets in constant time, rejects private SSRF URLs, and masks secrets', () => {
+  assert.equal(verifyBridgeSecret('super-secret-token-1234', 'super-secret-token-1234'), true);
+  assert.equal(verifyBridgeSecret('wrong-secret-token-1234', 'super-secret-token-1234'), false);
+  assert.equal(verifyBridgeSecret('', 'super-secret-token-1234'), false);
+
+  assert.equal(isSafeHttpsUrl('http://localhost:3000'), null);
+  assert.equal(isSafeHttpsUrl('https://127.0.0.1/api'), null);
+  assert.equal(isSafeHttpsUrl('https://169.254.169.254/latest'), null);
+  assert.ok(isSafeHttpsUrl('https://vienna-dashboard.vercel.app'));
+
+  const store = structuredClone(DEFAULT_STORE);
+  store.bridgeConfig = {
+    enabled: true,
+    vercelAppUrl: 'https://vienna-dashboard.vercel.app',
+    deployHookUrl: 'https://api.vercel.com/v1/integrations/deploy/prj_123/secret9999',
+    autoSyncOnChange: true,
+    syncSecret: 'abcd1234efgh5678ijkl',
+    lastSyncAt: null,
+    lastSyncDirection: null,
+    lastSyncStatus: null,
+    lastSyncMessage: null,
+  };
+
+  const sanitized = sanitizeBridgeStatus(store, 'https://ais-dev-example.run.app');
+  assert.equal(sanitized.hasSyncSecret, true);
+  assert.equal(sanitized.syncSecretHint, '••••ijkl');
+  assert.equal(sanitized.hasDeployHook, true);
+  assert.equal(sanitized.deployHookHint, '••••9999');
+  assert.equal(JSON.stringify(sanitized).includes('abcd1234efgh5678ijkl'), false);
+
+  const exported = buildExportBundle(store, 'guild-test');
+  assert.equal(JSON.stringify(exported).includes('abcd1234efgh5678ijkl'), false);
+  assert.equal(JSON.stringify(exported).includes('secret9999'), false);
+});
+
+test('fetchCachedImageAttachment refreshes expired Discord CDN URLs via bot token and caches result', async (t) => {
+  const previousFetch = global.fetch;
+  const previousToken = process.env.DISCORD_BOT_TOKEN;
+  process.env.DISCORD_BOT_TOKEN = 'test-bot-token';
+
+  const pixel = createCanvas(4, 4).toBuffer('image/png');
+  const expiredUrl = `https://cdn.discordapp.com/attachments/1512484369431003198/1561741774005993512/test-${Date.now()}.gif?ex=expired&is=expired&hm=abc`;
+  const refreshedUrl = 'https://cdn.discordapp.com/attachments/1512484369431003198/1561741774005993512/test-fresh.gif?ex=fresh&is=fresh&hm=xyz';
+
+  const seenUrls: string[] = [];
+  global.fetch = async (input: string | URL | Request) => {
+    const url = String(input);
+    seenUrls.push(url);
+    if (url === expiredUrl) {
+      return new Response('This content is no longer available.', { status: 404 });
+    }
+    if (url === 'https://discord.com/api/v10/attachments/refresh-urls') {
+      return new Response(
+        JSON.stringify({
+          refreshed_urls: [{ original: expiredUrl, refreshed: refreshedUrl }],
+        }),
+        { status: 200, headers: { 'content-type': 'application/json' } }
+      );
+    }
+    if (url === refreshedUrl) {
+      return new Response(new Uint8Array(pixel), { status: 200, headers: { 'content-type': 'image/gif' } });
+    }
+    return new Response('', { status: 404 });
+  };
+
+  t.after(() => {
+    global.fetch = previousFetch;
+    if (previousToken === undefined) {
+      delete process.env.DISCORD_BOT_TOKEN;
+    } else {
+      process.env.DISCORD_BOT_TOKEN = previousToken;
+    }
+  });
+
+  const prefix = `cdn-refresh-${Date.now()}`;
+  const att = await fetchCachedImageAttachment(expiredUrl, prefix, 'welcome-bg');
+  assert.ok(att);
+  assert.equal(att.name, 'welcome-bg.gif');
+  assert.ok(seenUrls.includes('https://discord.com/api/v10/attachments/refresh-urls'));
+  assert.ok(seenUrls.includes(refreshedUrl));
+});
+
+test('music engine detects YouTube, Spotify, SoundCloud, direct audio, search queries, and rejects unsafe URLs', () => {
+  assert.equal(detectMusicQueryKind('https://www.youtube.com/watch?v=dQw4w9WgXcQ').kind, 'youtube_video');
+  assert.equal(detectMusicQueryKind('https://youtu.be/dQw4w9WgXcQ').kind, 'youtube_video');
+  assert.equal(
+    detectMusicQueryKind('https://www.youtube.com/playlist?list=PL123456789').kind,
+    'youtube_playlist'
+  );
+
+  const spTrack = detectMusicQueryKind('https://open.spotify.com/track/4cOdK2wGLETKBW3PvgPWqT');
+  assert.equal(spTrack.kind, 'spotify');
+  if (spTrack.kind === 'spotify') {
+    assert.equal(spTrack.spotifyType, 'track');
+    assert.equal(spTrack.id, '4cOdK2wGLETKBW3PvgPWqT');
+  }
+
+  const spPlaylist = detectMusicQueryKind('https://open.spotify.com/intl-id/playlist/37i9dQZF1DXcBWIGoYBM5M');
+  assert.equal(spPlaylist.kind, 'spotify');
+  if (spPlaylist.kind === 'spotify') {
+    assert.equal(spPlaylist.spotifyType, 'playlist');
+    assert.equal(spPlaylist.id, '37i9dQZF1DXcBWIGoYBM5M');
+  }
+
+  assert.equal(detectMusicQueryKind('https://soundcloud.com/artist/track-name').kind, 'soundcloud');
+  assert.equal(detectMusicQueryKind('https://cdn.example.com/audio/song.mp3').kind, 'direct_audio');
+  assert.equal(detectMusicQueryKind('komang raim laode').kind, 'search');
+
+  assert.equal(detectMusicQueryKind('http://localhost:3000/song.mp3').kind, 'invalid_url');
+  assert.equal(detectMusicQueryKind('https://127.0.0.1/audio.mp3').kind, 'invalid_url');
+  assert.equal(detectMusicQueryKind('https://169.254.169.254/latest/meta-data').kind, 'invalid_url');
+  assert.equal(detectMusicQueryKind('file:///etc/passwd').kind, 'invalid_url');
+});
+
+test('parseSpotifyEmbedHtml extracts track and playlist items and formats duration safely', () => {
+  const trackHtml = `<script id="__NEXT_DATA__" type="application/json">${JSON.stringify({
+    props: {
+      pageProps: {
+        state: {
+          data: {
+            entity: {
+              title: 'Komang',
+              artists: [{ name: 'Raim Laode' }],
+              duration: 222000,
+              visualIdentity: { image: [{ url: 'https://i.scdn.co/image/abc123' }] },
+            },
+          },
+        },
+      },
+    },
+  })}</script>`;
+
+  const tracks = parseSpotifyEmbedHtml(trackHtml, 'track');
+  assert.equal(tracks.length, 1);
+  assert.equal(tracks[0].title, 'Komang');
+  assert.equal(tracks[0].artist, 'Raim Laode');
+  assert.equal(tracks[0].durationSec, 222);
+  assert.equal(formatSeconds(222), '3:42');
+  assert.equal(formatSeconds(3725), '1:02:05');
+
+  const playlistHtml = `<script id="__NEXT_DATA__" type="application/json">${JSON.stringify({
+    props: {
+      pageProps: {
+        state: {
+          data: {
+            entity: {
+              trackList: [
+                { title: 'Song One', subtitle: 'Artist A', duration: 180000 },
+                { title: 'Song Two', subtitle: 'Artist B', duration: 200000 },
+              ],
+            },
+          },
+        },
+      },
+    },
+  })}</script>`;
+  const playlistTracks = parseSpotifyEmbedHtml(playlistHtml, 'playlist');
+  assert.equal(playlistTracks.length, 2);
+  assert.equal(playlistTracks[1].title, 'Song Two');
+  assert.equal(playlistTracks[1].artist, 'Artist B');
+});
+
+test('music slash commands are registered and idle guild snapshot + controls respond safely', () => {
+  const names = buildViennaSlashCommands().map((c) => c.name);
+  for (const cmd of [
+    'join',
+    'leave',
+    'play',
+    'pause',
+    'resume',
+    'skip',
+    'stop',
+    'queue',
+    'nowplaying',
+    'volume',
+    'loop',
+    'shuffle',
+  ]) {
+    assert.ok(names.includes(cmd), `Missing slash command /${cmd}`);
+  }
+
+  const snap = getMusicSnapshot('non-existent-guild');
+  assert.equal(snap.connected, false);
+  assert.equal(controlMusic('non-existent-guild', 'skip').ok, false);
+  assert.ok(buildNowPlayingEmbed(snap).toJSON().title);
+  assert.ok(buildQueueEmbed(snap).toJSON().title);
+  assert.equal(buildMusicControlRows(snap).length, 1);
+});
 
 

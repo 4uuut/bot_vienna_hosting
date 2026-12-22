@@ -1,12 +1,13 @@
 import crypto from 'node:crypto';
 import { ensureGuildData, saveStore } from './store.ts';
 import type { PersistedStore } from './store.ts';
-import { isSafeHttpsUrl } from './utils.ts';
+import { isLocalUploadedAssetPath, isSafeHttpsUrl } from './utils.ts';
 import type {
   ActivityKind,
   AutoModRuleKey,
   AutoResponderRule,
   CustomCommand,
+  ManualProduct,
   MatchType,
   PresenceStatus,
   PunishmentType,
@@ -78,7 +79,7 @@ function applyNonSecretEnvPairs(
       summary.updatedGuildFieldsCount += 1;
       return;
     }
-    if (!isSafeHttpsUrl(val)) {
+    if (!isLocalUploadedAssetPath(val) && !isSafeHttpsUrl(val)) {
       summary.warnings.push(`${key} dilewati (URL harus HTTPS publik yang valid).`);
       return;
     }
@@ -554,6 +555,53 @@ export function applyDeclarativeUpdate(
       }
     }
 
+    if (Array.isArray(obj.products)) {
+      const gData = ensureGuildData(store, primaryGuildId);
+      for (const rawProd of obj.products.slice(0, 100)) {
+        if (!rawProd || typeof rawProd !== 'object') continue;
+        const p = rawProd as Partial<ManualProduct>;
+        const name = typeof p.name === 'string' ? p.name.trim().slice(0, 100) : '';
+        const code = typeof p.code === 'string' ? p.code.trim().toUpperCase().replace(/[^A-Z0-9_-]/g, '').slice(0, 20) : '';
+        const description = typeof p.description === 'string' ? p.description.trim().slice(0, 1800) : '';
+        const price = typeof p.price === 'number' && Number.isFinite(p.price) && p.price >= 0 ? Math.round(p.price) : -1;
+        if (!name || !code || !description || price < 0) continue;
+        const rawImg = typeof p.imageUrl === 'string' ? p.imageUrl.trim() : '';
+        const safeImg = !rawImg || isLocalUploadedAssetPath(rawImg) || isSafeHttpsUrl(rawImg) ? rawImg : '';
+        const safeCh = typeof p.channelId === 'string' && isSnowflake(p.channelId) ? p.channelId.trim() : '';
+        const footer = typeof p.footer === 'string' && p.footer.trim() ? p.footer.trim().slice(0, 120) : 'Powered by Vienna • Support Server';
+        const existingIdx = gData.products.findIndex((item) => item.code.toUpperCase() === code || (p.id && item.id === p.id));
+        const now = Date.now();
+        if (existingIdx >= 0) {
+          gData.products[existingIdx] = {
+            ...gData.products[existingIdx],
+            name,
+            code,
+            price,
+            description,
+            imageUrl: safeImg || gData.products[existingIdx].imageUrl,
+            channelId: safeCh || gData.products[existingIdx].channelId,
+            footer,
+            updatedAt: now,
+          };
+        } else {
+          gData.products.unshift({
+            id: typeof p.id === 'string' && p.id.trim() ? p.id.trim().slice(0, 40) : `prod-${crypto.randomUUID().slice(0, 8)}`,
+            code,
+            name,
+            price,
+            description,
+            imageUrl: safeImg,
+            channelId: safeCh,
+            footer,
+            messageId: null,
+            createdAt: now,
+            updatedAt: now,
+          });
+        }
+        summary.updatedGuildFieldsCount += 1;
+      }
+    }
+
     // Native Vienna guilds.json / full store guilds map
     if (obj.guilds && typeof obj.guilds === 'object' && !Array.isArray(obj.guilds)) {
       const guildsObj = obj.guilds as Record<string, unknown>;
@@ -963,5 +1011,6 @@ export function buildExportBundle(store: PersistedStore, primaryGuildId: string)
           autoMod: gData.autoMod,
         }
       : null,
+    products: gData ? gData.products : [],
   };
 }

@@ -39,6 +39,18 @@ import type {
 import { ensureGuildData, saveStore } from './store.ts';
 import type { PersistedStore } from './store.ts';
 import {
+  buildMusicControlRows,
+  buildNowPlayingEmbed,
+  buildQueueEmbed,
+  controlMusic,
+  enqueueAndPlayTracks,
+  getMusicSnapshot,
+  isVoiceChannelValid,
+  joinGuildVoiceChannel,
+  leaveGuildVoice,
+  resolveMusicTracks,
+} from './music.ts';
+import {
   fetchCachedImageAttachment,
   formatRupiah,
   formatWibDate,
@@ -105,6 +117,7 @@ const inviteCache = new Map<string, Map<string, number>>();
 const spamWindow = new Map<string, number[]>();
 const processedMessageIds = new Map<string, number>();
 const processedMemberAddKeys = new Map<string, number>();
+const memberAddInFlightKeys = new Set<string>();
 const inviteProcessingLocks = new Map<string, Promise<void>>();
 
 const DAY_MS = 24 * 60 * 60 * 1000;
@@ -1085,14 +1098,66 @@ async function purgeChannelMessages(
   return { deleted, failed };
 }
 
+interface WelcomeChannelLike {
+  send: (payload: Record<string, unknown>) => Promise<unknown>;
+  messages?: {
+    fetch?: (opts: { limit: number }) => Promise<{
+      values?: () => Iterable<{
+        id: string;
+        createdTimestamp?: number;
+        author?: { id?: string };
+        content?: string;
+        delete?: () => Promise<unknown>;
+      }>;
+    }>;
+  };
+}
+
+function isRecentWelcomeMessageForMember(
+  msg: { id: string; createdTimestamp?: number; author?: { id?: string }; content?: string },
+  botUserId: string,
+  memberId: string,
+  now: number
+): boolean {
+  if (msg.author?.id !== botUserId) return false;
+  if (typeof msg.createdTimestamp === 'number' && now - msg.createdTimestamp > 60_000) return false;
+  const content = msg.content ?? '';
+  return (
+    content.includes(`<@${memberId}>`) ||
+    (content.toLowerCase().includes('welcome') && content.includes(memberId))
+  );
+}
+
 async function sendWelcomeForMember(
   client: Client,
   member: GuildMember,
   gData: GuildViennaData,
   store: PersistedStore,
-  channel: { send: (payload: Record<string, unknown>) => Promise<unknown> },
-  ctx: RuntimeContext
+  channel: WelcomeChannelLike,
+  ctx: RuntimeContext,
+  options: { dedupeChannel?: boolean } = {}
 ): Promise<boolean> {
+  const botUserId = client.user?.id ?? '';
+  const dedupeChannel = Boolean(options.dedupeChannel && botUserId);
+
+  if (dedupeChannel && typeof channel.messages?.fetch === 'function') {
+    try {
+      const recent = await channel.messages.fetch({ limit: 8 });
+      const now = Date.now();
+      const messages = [...(recent?.values?.() ?? [])];
+      if (messages.some((m) => isRecentWelcomeMessageForMember(m, botUserId, member.id, now))) {
+        ctx.pushLog(
+          'welcome',
+          `Welcome ganda dicegah untuk ${member.user.tag}`,
+          'Pesan welcome serupa sudah terkirim baru saja di channel.'
+        );
+        return false;
+      }
+    } catch {
+      // Proceed if bot lacks ReadMessageHistory permission
+    }
+  }
+
   const rawTitle = renderWelcomeText(gData.welcomeTitle || store.settings.welcomeTitle, member);
   const rawDesc = renderWelcomeText(gData.welcomeDescription || store.settings.welcomeMessage, member);
 
@@ -1123,12 +1188,37 @@ async function sendWelcomeForMember(
     const welcomeContent =
       [formattedTitle, cleanDesc].filter(Boolean).join('\n') ||
       `**𝑾𝒆𝒍𝒄𝒐𝒎𝒆, <@${member.id}>!**\n**To the Royal House ${member.guild.name}.**`;
-    await channel.send({
+    const sentMsg = (await channel.send({
       content: welcomeContent,
       files: [att],
       allowedMentions: { users: [member.id], parse: [] },
-    });
+    })) as { id?: string } | null | undefined;
     ctx.pushLog('welcome', `Welcome card dikirim untuk ${member.user.tag}`, member.guild.name);
+
+    if (dedupeChannel && sentMsg?.id && typeof channel.messages?.fetch === 'function') {
+      const keptId = sentMsg.id;
+      const cleanupTimer = setTimeout(() => {
+        void (async () => {
+          try {
+            const recent = await channel.messages?.fetch?.({ limit: 8 });
+            const now = Date.now();
+            const messages = [...(recent?.values?.() ?? [])];
+            const duplicates = messages.filter(
+              (m) => m.id !== keptId && isRecentWelcomeMessageForMember(m, botUserId, member.id, now)
+            );
+            for (const dup of duplicates) {
+              await dup.delete?.().catch(() => undefined);
+            }
+          } catch {
+            // Ignore missing ManageMessages or fetch failures
+          }
+        })();
+      }, 2500);
+      if (typeof (cleanupTimer as { unref?: () => void }).unref === 'function') {
+        (cleanupTimer as { unref: () => void }).unref();
+      }
+    }
+
     return true;
   } catch (err) {
     ctx.pushLog('error', 'Gagal mengirim welcome card', err instanceof Error ? err.message : String(err));
@@ -1170,67 +1260,78 @@ export async function handleGuildMemberAdd(
   member: GuildMember,
   ctx: RuntimeContext
 ): Promise<void> {
-  if (
-    member.guild?.id &&
-    member.id &&
-    !markProcessedOnce(processedMemberAddKeys, `${member.guild.id}:${member.id}`, 15_000)
-  ) {
-    return;
-  }
-
-  const store = ctx.getStore();
-  const gData = ensureGuildData(store, member.guild.id);
-
-  // 1. Welcome Banner + Message
-  const welcomeChannelId = gData.welcomeChannelId || store.settings.welcomeChannelId;
-  if (store.settings.welcomeEnabled && welcomeChannelId) {
-    const ch =
-      member.guild.channels.cache.get(welcomeChannelId) ??
-      (await member.guild.channels.fetch(welcomeChannelId).catch(() => null));
-    if (ch && ch.isTextBased()) {
-      await sendWelcomeForMember(client, member, gData, store, ch, ctx);
+  const memberKey = member.guild?.id && member.id ? `${member.guild.id}:${member.id}` : '';
+  if (memberKey) {
+    if (memberAddInFlightKeys.has(memberKey)) {
+      return;
     }
+    if (!markProcessedOnce(processedMemberAddKeys, memberKey, 60_000)) {
+      return;
+    }
+    memberAddInFlightKeys.add(memberKey);
   }
 
-  // 2. Inviter Attribution
-  if (gData.inviterChannelId) {
-    await withInviteProcessingLock(member.guild.id, async () => {
-      let matchedInviterId: string | null = null;
-      try {
-        const prevInvites = inviteCache.get(member.guild.id) ?? new Map<string, number>();
-        const newInvites = await member.guild.invites.fetch();
-        const nextMap = new Map<string, number>();
+  try {
+    const store = ctx.getStore();
+    const gData = ensureGuildData(store, member.guild.id);
 
-        for (const inv of newInvites.values()) {
-          const uses = inv.uses ?? 0;
-          nextMap.set(inv.code, uses);
-          const prevUses = prevInvites.get(inv.code) ?? 0;
-          if (uses > prevUses && inv.inviter?.id && !matchedInviterId) {
-            matchedInviterId = inv.inviter.id;
+    // 1. Welcome Banner + Message
+    const welcomeChannelId = gData.welcomeChannelId || store.settings.welcomeChannelId;
+    if (store.settings.welcomeEnabled && welcomeChannelId) {
+      const ch =
+        member.guild.channels.cache.get(welcomeChannelId) ??
+        (await member.guild.channels.fetch(welcomeChannelId).catch(() => null));
+      if (ch && ch.isTextBased()) {
+        await sendWelcomeForMember(client, member, gData, store, ch as WelcomeChannelLike, ctx, {
+          dedupeChannel: true,
+        });
+      }
+    }
+
+    // 2. Inviter Attribution
+    if (gData.inviterChannelId) {
+      await withInviteProcessingLock(member.guild.id, async () => {
+        let matchedInviterId: string | null = null;
+        try {
+          const prevInvites = inviteCache.get(member.guild.id) ?? new Map<string, number>();
+          const newInvites = await member.guild.invites.fetch();
+          const nextMap = new Map<string, number>();
+
+          for (const inv of newInvites.values()) {
+            const uses = inv.uses ?? 0;
+            nextMap.set(inv.code, uses);
+            const prevUses = prevInvites.get(inv.code) ?? 0;
+            if (uses > prevUses && inv.inviter?.id && !matchedInviterId) {
+              matchedInviterId = inv.inviter.id;
+            }
           }
+          inviteCache.set(member.guild.id, nextMap);
+        } catch {
+          // Ignore missing ManageGuild/Invite attribution failures; log will still report fallback
         }
-        inviteCache.set(member.guild.id, nextMap);
-      } catch {
-        // Ignore missing ManageGuild/Invite attribution failures; log will still report fallback
-      }
 
-      if (matchedInviterId) {
-        gData.inviteCounts[matchedInviterId] = (gData.inviteCounts[matchedInviterId] ?? 0) + 1;
-        saveStore(store);
-      }
-
-      try {
-        const invCh =
-          member.guild.channels.cache.get(gData.inviterChannelId) ??
-          (await member.guild.channels.fetch(gData.inviterChannelId).catch(() => null));
-        if (invCh && invCh.isTextBased()) {
-          const total = matchedInviterId ? gData.inviteCounts[matchedInviterId] ?? 0 : 0;
-          await sendInviterLogForMember(client, member, gData, matchedInviterId, total, invCh, ctx);
+        if (matchedInviterId) {
+          gData.inviteCounts[matchedInviterId] = (gData.inviteCounts[matchedInviterId] ?? 0) + 1;
+          saveStore(store);
         }
-      } catch (err) {
-        ctx.pushLog('error', 'Gagal mengirim inviter log', err instanceof Error ? err.message : String(err));
-      }
-    });
+
+        try {
+          const invCh =
+            member.guild.channels.cache.get(gData.inviterChannelId) ??
+            (await member.guild.channels.fetch(gData.inviterChannelId).catch(() => null));
+          if (invCh && invCh.isTextBased()) {
+            const total = matchedInviterId ? gData.inviteCounts[matchedInviterId] ?? 0 : 0;
+            await sendInviterLogForMember(client, member, gData, matchedInviterId, total, invCh, ctx);
+          }
+        } catch (err) {
+          ctx.pushLog('error', 'Gagal mengirim inviter log', err instanceof Error ? err.message : String(err));
+        }
+      });
+    }
+  } finally {
+    if (memberKey) {
+      memberAddInFlightKeys.delete(memberKey);
+    }
   }
 }
 
@@ -1512,6 +1613,134 @@ export async function handleMessageCreate(
       return;
     }
 
+    // Prefix music & voice commands
+    const musicArg = withoutPrefix.slice(rawTrigger?.length ?? 0).trim();
+    const guildMemberForVoice =
+      message.member ?? (await message.guild.members.fetch(message.author.id).catch(() => null));
+    const userVoiceChannel = guildMemberForVoice?.voice?.channel ?? null;
+
+    if (trigger === 'join') {
+      if (!userVoiceChannel || !isVoiceChannelValid(userVoiceChannel)) {
+        await message.reply('Masuk ke voice channel dulu ya sebelum memakai perintah join.').catch(() => undefined);
+        return;
+      }
+      try {
+        await joinGuildVoiceChannel(message.guild, userVoiceChannel, {
+          textChannelId: message.channelId,
+          onLog: (s, d) => ctx.pushLog('music', s, d),
+        });
+        await message.reply(`🎧 Berhasil bergabung ke <#${userVoiceChannel.id}>.`).catch(() => undefined);
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : 'Gagal masuk ke voice channel.';
+        await message.reply(`❌ ${msg}`).catch(() => undefined);
+      }
+      return;
+    }
+
+    if (trigger === 'leave' || trigger === 'dc' || trigger === 'disconnect') {
+      const left = leaveGuildVoice(message.guild.id);
+      await message
+        .reply(left ? '👋 Bot keluar dari voice channel & pemutaran dihentikan.' : 'Bot sedang tidak di voice channel.')
+        .catch(() => undefined);
+      if (left) ctx.pushLog('music', `Leave voice channel oleh ${message.author.tag}`, message.guild.name);
+      return;
+    }
+
+    if (trigger === 'play' || trigger === 'p') {
+      if (!musicArg) {
+        await message.reply(`Contoh penggunaan: \`${prefix}play https://youtu.be/...\` atau link Spotify / judul lagu.`).catch(() => undefined);
+        return;
+      }
+      if (!userVoiceChannel || !isVoiceChannelValid(userVoiceChannel)) {
+        await message.reply('Masuk ke voice channel dulu ya supaya bot bisa ikut join & memutar lagu!').catch(() => undefined);
+        return;
+      }
+      try {
+        const tracks = await resolveMusicTracks(musicArg, `<@${message.author.id}>`);
+        const { session, added, startedNow } = await enqueueAndPlayTracks(
+          message.guild,
+          userVoiceChannel,
+          tracks,
+          { textChannel: message.channel, onLog: (s, d) => ctx.pushLog('music', s, d) }
+        );
+        const snap = getMusicSnapshot(message.guild.id);
+        if (startedNow || added === 1) {
+          await message
+            .reply({
+              content:
+                added > 1
+                  ? `✅ Menambahkan **${added} lagu** dari playlist ke antrean di <#${session.voiceChannelId}>.`
+                  : startedNow
+                    ? `🎶 Mulai memutar **${tracks[0].title}**`
+                    : `➕ Ditambahkan ke antrean: **${tracks[0].title}**`,
+              embeds: startedNow ? [buildNowPlayingEmbed(snap)] : undefined,
+              components: startedNow ? buildMusicControlRows(snap) : undefined,
+            })
+            .catch(() => undefined);
+        } else {
+          await message
+            .reply(`✅ Menambahkan **${added} lagu** ke antrean di <#${session.voiceChannelId}>.`)
+            .catch(() => undefined);
+        }
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : 'Gagal memutar lagu.';
+        await message.reply(`❌ ${msg}`).catch(() => undefined);
+      }
+      return;
+    }
+
+    if (trigger === 'skip' || trigger === 's') {
+      const r = controlMusic(message.guild.id, 'skip');
+      await message.reply(r.message).catch(() => undefined);
+      return;
+    }
+    if (trigger === 'pause') {
+      const r = controlMusic(message.guild.id, 'pause');
+      await message.reply(r.message).catch(() => undefined);
+      return;
+    }
+    if (trigger === 'resume') {
+      const r = controlMusic(message.guild.id, 'resume');
+      await message.reply(r.message).catch(() => undefined);
+      return;
+    }
+    if (trigger === 'stop') {
+      const r = controlMusic(message.guild.id, 'stop');
+      await message.reply(r.message).catch(() => undefined);
+      return;
+    }
+    if (trigger === 'queue' || trigger === 'q') {
+      await message.reply({ embeds: [buildQueueEmbed(getMusicSnapshot(message.guild.id))] }).catch(() => undefined);
+      return;
+    }
+    if (trigger === 'np' || trigger === 'nowplaying') {
+      const snap = getMusicSnapshot(message.guild.id);
+      await message
+        .reply({ embeds: [buildNowPlayingEmbed(snap)], components: snap.connected ? buildMusicControlRows(snap) : [] })
+        .catch(() => undefined);
+      return;
+    }
+    if (trigger === 'vol' || trigger === 'volume') {
+      const r = controlMusic(message.guild.id, 'volume', Number(musicArg));
+      await message.reply(r.message).catch(() => undefined);
+      return;
+    }
+    if (trigger === 'loop') {
+      const mode = musicArg.toLowerCase();
+      const r = controlMusic(
+        message.guild.id,
+        'loop',
+        mode === 'off' || mode === 'track' || mode === 'queue' ? mode : undefined
+      );
+      await message.reply(r.message).catch(() => undefined);
+      return;
+    }
+    if (trigger === 'shuffle') {
+      const r = controlMusic(message.guild.id, 'shuffle');
+      await message.reply(r.message).catch(() => undefined);
+      return;
+    }
+
     const custom = store.commands.find((c) => c.enabled && c.trigger.toLowerCase() === trigger);
     if (custom) {
       custom.usageCount += 1;
@@ -1623,6 +1852,7 @@ export async function handleSlashCommand(
         { name: 'Utilitas', value: '`/ping`, `/help`, `/serverinfo`, `/userinfo`, `/poll`, `/say`' },
         { name: 'Panel & Setup', value: '`/set welcome`, `/set ticket`, `/set verify`, `/set order`, `/panel verif`, `/reset verif`, `/inviter`' },
         { name: 'Store & Pengumuman', value: '`/pricelist`, `/announcement`, `/edit-pesan`, `/qrist`, `/acc payment`' },
+        { name: 'Musik & Voice', value: '`/join`, `/leave`, `/play`, `/pause`, `/resume`, `/skip`, `/stop`, `/queue`, `/nowplaying`, `/volume`, `/loop`, `/shuffle`' },
         { name: 'Moderasi & AutoMod', value: '`/warn`, `/warnings`, `/clear-warnings`, `/timeout`, `/untimeout`, `/kick`, `/ban`, `/unban`, `/modlogs`, `/case`, `/set-modlog`, `/set-modrole`, `/mod-config`, `/set-punishment`, `/hapus chat`' }
       );
     await interaction.reply({ embeds: [embed], flags: MessageFlags.Ephemeral });
@@ -1969,7 +2199,9 @@ export async function handleSlashCommand(
           guild,
         } as unknown as GuildMember);
 
-      const ok = await sendWelcomeForMember(client, fetchedMember, gData, store, targetCh, ctx);
+      const ok = await sendWelcomeForMember(client, fetchedMember, gData, store, targetCh, ctx, {
+        dedupeChannel: false,
+      });
       const replyText = ok
         ? `Pratinjau Welcome untuk <@${targetUser.id}> berhasil dikirim ke <#${targetCh.id}>.`
         : 'Gagal mengirim pratinjau Welcome. Periksa izin bot atau URL background.';
@@ -2619,6 +2851,145 @@ export async function handleSlashCommand(
       await interaction.reply({ embeds: [embed], flags: MessageFlags.Ephemeral });
     }
   }
+
+  // Voice & Music Player slash commands
+  if (
+    interaction.commandName === 'join' ||
+    interaction.commandName === 'leave' ||
+    interaction.commandName === 'play' ||
+    interaction.commandName === 'pause' ||
+    interaction.commandName === 'resume' ||
+    interaction.commandName === 'skip' ||
+    interaction.commandName === 'stop' ||
+    interaction.commandName === 'queue' ||
+    interaction.commandName === 'nowplaying' ||
+    interaction.commandName === 'volume' ||
+    interaction.commandName === 'loop' ||
+    interaction.commandName === 'shuffle'
+  ) {
+    const resolveMemberVoiceChannel = async () => {
+      const m = member && 'voice' in member
+        ? member
+        : await guild.members.fetch(interaction.user.id).catch(() => null);
+      const vc = m?.voice?.channel ?? null;
+      return vc && isVoiceChannelValid(vc) ? vc : null;
+    };
+
+    if (interaction.commandName === 'join') {
+      const chosen = interaction.options.getChannel('channel');
+      const targetVc =
+        chosen && isVoiceChannelValid(chosen)
+          ? chosen
+          : await resolveMemberVoiceChannel();
+      if (!targetVc) {
+        await interaction.reply({
+          content: 'Masuk ke voice channel dulu atau pilih parameter `channel` pada `/join`.',
+          flags: MessageFlags.Ephemeral,
+        });
+        return;
+      }
+      await interaction.deferReply();
+      try {
+        await joinGuildVoiceChannel(guild, targetVc, {
+          textChannelId: interaction.channelId,
+          onLog: (s, d) => ctx.pushLog('music', s, d),
+        });
+        await interaction.editReply(`🎧 Berhasil masuk ke voice channel <#${targetVc.id}>! Gunakan \`/play <link/judul>\` untuk memutar lagu.`);
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : 'Gagal masuk ke voice channel.';
+        await interaction.editReply(`❌ ${msg}`);
+      }
+      return;
+    }
+
+    if (interaction.commandName === 'leave') {
+      const left = leaveGuildVoice(guild.id);
+      if (left) ctx.pushLog('music', `/leave oleh ${interaction.user.tag}`, guild.name);
+      await interaction.reply(
+        left
+          ? '👋 Musik dihentikan dan bot keluar dari voice channel.'
+          : 'Bot sedang tidak berada di voice channel.'
+      );
+      return;
+    }
+
+    if (interaction.commandName === 'play') {
+      const query = interaction.options.getString('lagu', true).trim();
+      const targetVc = await resolveMemberVoiceChannel();
+      if (!targetVc) {
+        await interaction.reply({
+          content: 'Masuk ke voice channel dulu ya sebelum menggunakan `/play`.',
+          flags: MessageFlags.Ephemeral,
+        });
+        return;
+      }
+      await interaction.deferReply();
+      try {
+        const tracks = await resolveMusicTracks(query, `<@${interaction.user.id}>`);
+        const { session, added, startedNow } = await enqueueAndPlayTracks(guild, targetVc, tracks, {
+          textChannel: interaction.channel,
+          onLog: (s, d) => ctx.pushLog('music', s, d),
+        });
+        const snap = getMusicSnapshot(guild.id);
+        await interaction.editReply({
+          content:
+            added > 1
+              ? `✅ Menambahkan **${added} lagu** dari playlist ke antrean di <#${session.voiceChannelId}>.`
+              : startedNow
+                ? `🎶 Mulai memutar **${tracks[0].title}**`
+                : `➕ Ditambahkan ke antrean: **${tracks[0].title}**`,
+          embeds: [buildNowPlayingEmbed(snap)],
+          components: buildMusicControlRows(snap),
+        });
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : 'Gagal memutar lagu.';
+        await interaction.editReply(`❌ ${msg}`);
+      }
+      return;
+    }
+
+    if (interaction.commandName === 'queue') {
+      await interaction.reply({ embeds: [buildQueueEmbed(getMusicSnapshot(guild.id))] });
+      return;
+    }
+
+    if (interaction.commandName === 'nowplaying') {
+      const snap = getMusicSnapshot(guild.id);
+      await interaction.reply({
+        embeds: [buildNowPlayingEmbed(snap)],
+        components: snap.connected ? buildMusicControlRows(snap) : [],
+      });
+      return;
+    }
+
+    if (interaction.commandName === 'volume') {
+      const persen = interaction.options.getInteger('persen', true);
+      const r = controlMusic(guild.id, 'volume', persen);
+      await interaction.reply({ content: r.message, flags: r.ok ? undefined : MessageFlags.Ephemeral });
+      return;
+    }
+
+    if (interaction.commandName === 'loop') {
+      const mode = interaction.options.getString('mode', true);
+      const r = controlMusic(guild.id, 'loop', mode);
+      await interaction.reply({ content: r.message, flags: r.ok ? undefined : MessageFlags.Ephemeral });
+      return;
+    }
+
+    const actionMap: Record<string, 'pause' | 'resume' | 'skip' | 'stop' | 'shuffle'> = {
+      pause: 'pause',
+      resume: 'resume',
+      skip: 'skip',
+      stop: 'stop',
+      shuffle: 'shuffle',
+    };
+    const mapped = actionMap[interaction.commandName];
+    if (mapped) {
+      const r = controlMusic(guild.id, mapped);
+      await interaction.reply({ content: r.message, flags: r.ok ? undefined : MessageFlags.Ephemeral });
+      return;
+    }
+  }
 }
 
 export async function handleButton(
@@ -2636,6 +3007,33 @@ export async function handleButton(
     rawMember && 'roles' in rawMember && rawMember.roles && 'cache' in (rawMember.roles as unknown as Record<string, unknown>)
       ? rawMember
       : cachedMember ?? rawMember;
+
+  if (interaction.customId.startsWith('music:')) {
+    const action = interaction.customId.slice('music:'.length);
+    if (action === 'leave') {
+      leaveGuildVoice(guild.id);
+      ctx.pushLog('music', `Tombol Leave ditekan oleh ${interaction.user.tag}`, guild.name);
+      await interaction.update({
+        content: '👋 Bot keluar dari voice channel.',
+        embeds: [buildNowPlayingEmbed(getMusicSnapshot(guild.id))],
+        components: [],
+      });
+      return;
+    }
+    if (action === 'toggle' || action === 'skip' || action === 'loop' || action === 'stop') {
+      const r = controlMusic(guild.id, action);
+      if (!r.ok) {
+        await interaction.reply({ content: r.message, flags: MessageFlags.Ephemeral });
+        return;
+      }
+      await interaction.update({
+        content: r.message,
+        embeds: [buildNowPlayingEmbed(r.snapshot)],
+        components: r.snapshot.connected ? buildMusicControlRows(r.snapshot) : [],
+      });
+      return;
+    }
+  }
 
   if (interaction.customId === 'vienna_verify_open' || interaction.customId.startsWith('verify:')) {
     const existing = gData.verifyRecords[interaction.user.id];

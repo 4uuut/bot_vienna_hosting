@@ -5,6 +5,7 @@ import type {
   BotSettings,
   CustomCommand,
   GuildViennaData,
+  VercelBridgeConfig,
 } from '../src/types.ts';
 
 export const DEFAULT_GUILD_ID =
@@ -14,9 +15,7 @@ export const DEFAULT_APPLICATION_ID =
   (process.env.DISCORD_APPLICATION_ID ?? '').trim() || '1555753669729849354';
 
 const DEFAULT_ASSETS = {
-  welcomeBackgroundUrl:
-    (process.env.WELCOME_BACKGROUND_URL ?? '').trim() ||
-    'https://cdn.discordapp.com/attachments/1512484369431003198/1561741774005993512/5805D78B-4FEC-435D-ACDD-5675AE187BD5.gif?ex=6ad774de&is=6ad6235e&hm=9cd913e2f827ab7d9d65afd5bf6b403576f28c9d7706ac086de87fc03384a5c8&',
+  welcomeBackgroundUrl: (process.env.WELCOME_BACKGROUND_URL ?? '').trim(),
   verifyBannerUrl:
     (process.env.VERIFY_BANNER_URL ?? '').trim() ||
     'https://cdn.discordapp.com/attachments/1512484369431003198/1561741773515264020/8C6F6662-6164-4E7E-9050-03A7C26F52B8.gif?ex=6ad774de&is=6ad6235e&hm=d6f0382ba879d6497ee5215c4b85904340739af12db5e3f2641b31dbc1cacbc2&',
@@ -36,6 +35,7 @@ export interface PersistedStore {
   commands: CustomCommand[];
   autoResponders: AutoResponderRule[];
   guilds: Record<string, GuildViennaData>;
+  bridgeConfig?: VercelBridgeConfig;
 }
 
 export function getDataFilePath(): string {
@@ -46,6 +46,10 @@ export function getDataFilePath(): string {
 
 export function getImageCacheDir(): string {
   return path.resolve(path.dirname(getDataFilePath()), 'image-cache', 'configured');
+}
+
+export function getUploadedAssetsDir(): string {
+  return path.resolve(path.dirname(getDataFilePath()), 'image-cache', 'uploads');
 }
 
 export function createDefaultGuildData(guildId: string): GuildViennaData {
@@ -163,6 +167,17 @@ export const DEFAULT_STORE: PersistedStore = {
     },
   ],
   guilds: {},
+  bridgeConfig: {
+    enabled: false,
+    vercelAppUrl: (process.env.VERCEL_APP_URL ?? '').trim(),
+    deployHookUrl: (process.env.VERCEL_DEPLOY_HOOK_URL ?? '').trim(),
+    autoSyncOnChange: true,
+    syncSecret: '',
+    lastSyncAt: null,
+    lastSyncDirection: null,
+    lastSyncStatus: null,
+    lastSyncMessage: null,
+  },
 };
 
 export function loadStore(): PersistedStore {
@@ -175,6 +190,10 @@ export function loadStore(): PersistedStore {
     const cacheDir = getImageCacheDir();
     if (!fs.existsSync(cacheDir)) {
       fs.mkdirSync(cacheDir, { recursive: true });
+    }
+    const uploadsDir = getUploadedAssetsDir();
+    if (!fs.existsSync(uploadsDir)) {
+      fs.mkdirSync(uploadsDir, { recursive: true });
     }
     if (!fs.existsSync(dataFile)) {
       const initial = structuredClone(DEFAULT_STORE);
@@ -194,6 +213,10 @@ export function loadStore(): PersistedStore {
         ? parsed.autoResponders
         : structuredClone(DEFAULT_STORE.autoResponders),
       guilds: parsed.guilds && typeof parsed.guilds === 'object' ? parsed.guilds : {},
+      bridgeConfig: {
+        ...DEFAULT_STORE.bridgeConfig!,
+        ...(parsed.bridgeConfig ?? {}),
+      },
     };
     ensureGuildData(loaded, DEFAULT_GUILD_ID);
     return loaded;
@@ -231,7 +254,7 @@ export function ensureGuildData(store: PersistedStore, guildId: string): GuildVi
     ...existing,
     applicationId: existing.applicationId || base.applicationId,
     orderChannelId: existing.orderChannelId || base.orderChannelId,
-    welcomeBackgroundUrl: existing.welcomeBackgroundUrl || base.welcomeBackgroundUrl,
+    welcomeBackgroundUrl: existing.welcomeBackgroundUrl ?? base.welcomeBackgroundUrl,
     verifyBannerUrl: existing.verifyBannerUrl || base.verifyBannerUrl,
     ticketBannerUrl: existing.ticketBannerUrl || base.ticketBannerUrl,
     qrisImageUrl: existing.qrisImageUrl || base.qrisImageUrl,

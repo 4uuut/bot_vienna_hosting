@@ -7,16 +7,20 @@ import { CommandsTab } from './components/CommandsTab';
 import { RespondersTab } from './components/RespondersTab';
 import { AnnounceTab } from './components/AnnounceTab';
 import { SettingsTab } from './components/SettingsTab';
+import { VercelBridgeTab } from './components/VercelBridgeTab';
+import { MusicTab } from './components/MusicTab';
 import type { DashboardPayload } from './types';
 
-type TabKey = 'overview' | 'store' | 'moderation' | 'commands' | 'announce' | 'settings';
+type TabKey = 'overview' | 'music' | 'store' | 'moderation' | 'commands' | 'announce' | 'vercel' | 'settings';
 
 const NAV_ITEMS: Array<{ key: TabKey; label: string }> = [
   { key: 'overview', label: 'Ringkasan' },
+  { key: 'music', label: 'Musik & Voice' },
   { key: 'store', label: 'Toko & Tiket' },
   { key: 'moderation', label: 'Moderasi' },
   { key: 'commands', label: 'Perintah' },
   { key: 'announce', label: 'Siaran' },
+  { key: 'vercel', label: 'Koneksi Vercel' },
   { key: 'settings', label: 'Pengaturan' },
 ];
 
@@ -195,6 +199,9 @@ export default function App() {
                 reconnecting={reconnecting}
               />
             )}
+            {activeTab === 'music' && (
+              <MusicTab status={data.status} prefix={data.settings.prefix} />
+            )}
             {activeTab === 'store' && (
               <ViennaStoreTab
                 status={data.status}
@@ -223,6 +230,12 @@ export default function App() {
             )}
             {activeTab === 'announce' && (
               <AnnounceTab status={data.status} onRefresh={fetchStatus} />
+            )}
+            {activeTab === 'vercel' && (
+              <VercelBridgeTab
+                bridgeStatus={data.bridgeStatus}
+                onRefresh={fetchStatus}
+              />
             )}
             {activeTab === 'settings' && (
               <SettingsTab
