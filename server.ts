@@ -1974,6 +1974,7 @@ app.post('/api/bot/music/control', (req: Request, res: Response) => {
     'stop',
     'shuffle',
     'loop',
+    'autoplay',
     'volume',
     'remove',
   ]);
@@ -1987,7 +1988,7 @@ app.post('/api/bot/music/control', (req: Request, res: Response) => {
   const index = typeof body.index === 'number' ? body.index : undefined;
   const result = controlMusic(
     guildId,
-    action as 'pause' | 'resume' | 'toggle' | 'skip' | 'stop' | 'shuffle' | 'loop' | 'volume' | 'remove',
+    action as 'pause' | 'resume' | 'toggle' | 'skip' | 'stop' | 'shuffle' | 'loop' | 'autoplay' | 'volume' | 'remove',
     value,
     index
   );

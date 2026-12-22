@@ -471,6 +471,58 @@ async function sendPurchaseLogMessage(params: {
   return { id: sent.id, channelId: logCh.id };
 }
 
+const MUSIC_PREFIX_TRIGGERS = new Set([
+  'join',
+  'leave',
+  'dc',
+  'disconnect',
+  'play',
+  'p',
+  'skip',
+  's',
+  'pause',
+  'resume',
+  'stop',
+  'queue',
+  'q',
+  'np',
+  'nowplaying',
+  'vol',
+  'volume',
+  'loop',
+  'shuffle',
+  'autoplay',
+  'ap',
+]);
+
+export function parseMusicPrefixCommand(
+  content: string,
+  configuredPrefix: string
+): { prefixUsed: string; trigger: string; arg: string } | null {
+  const trimmed = content.trim();
+  if (!trimmed) return null;
+
+  const candidates = Array.from(new Set([configuredPrefix, 'm!', 'M!'].filter(Boolean)));
+  for (const cand of candidates) {
+    const matches =
+      cand.toLowerCase() === 'm!'
+        ? trimmed.toLowerCase().startsWith('m!')
+        : trimmed.startsWith(cand);
+    if (!matches) continue;
+    const withoutPrefix = trimmed.slice(cand.length).trim();
+    const match = withoutPrefix.match(/^([^\s]+)([\s\S]*)$/);
+    if (!match) continue;
+    const trigger = match[1].toLowerCase();
+    if (!MUSIC_PREFIX_TRIGGERS.has(trigger)) continue;
+    return {
+      prefixUsed: cand.toLowerCase() === 'm!' ? 'm!' : cand,
+      trigger,
+      arg: match[2].trim(),
+    };
+  }
+  return null;
+}
+
 export function sanitizeSellerName(raw?: string | null): string {
   if (!raw || typeof raw !== 'string') return '';
   return raw
@@ -1712,43 +1764,12 @@ export async function handleMessageCreate(
     }
   }
 
-  // 4. Custom Prefix Commands & Auto-Responder
+  // 4. Custom Prefix Commands & Auto-Responder (plus m! shorthand for music commands like m!p\nhttps://...)
   const prefix = store.settings.prefix;
-  if (content.startsWith(prefix)) {
-    const withoutPrefix = content.slice(prefix.length).trim();
-    const [rawTrigger] = withoutPrefix.split(/\s+/);
-    const trigger = (rawTrigger ?? '').toLowerCase();
-
-    if (trigger === 'ping') {
-      const wsPing = Math.max(0, Math.round(client.ws.ping));
-      await message.reply(`Pong! Latensi ${wsPing}ms · Uptime ${ctx.getUptimeString()}`).catch(() => undefined);
-      ctx.pushLog('command', `${prefix}ping oleh ${message.author.tag}`, `${wsPing}ms`);
-      return;
-    }
-
-    if (trigger === 'help') {
-      const active = store.commands.filter((c) => c.enabled);
-      const list = active.map((c) => `\`${prefix}${c.trigger}\` — ${c.description}`).join('\n');
-      await message
-        .reply(list ? `**Custom Commands:**\n${list}` : 'Gunakan `/help` untuk daftar perintah lengkap.')
-        .catch(() => undefined);
-      return;
-    }
-
-    if (trigger === 'invites') {
-      const targetUser = message.mentions.users.first() ?? message.author;
-      const total = gData.inviteCounts[targetUser.id] ?? 0;
-      await message
-        .reply({
-          content: `✿ **Total Invite <@${targetUser.id}>:** **${total}** undangan tercatat.`,
-          allowedMentions: { parse: [] },
-        })
-        .catch(() => undefined);
-      return;
-    }
-
-    // Prefix music & voice commands
-    const musicArg = withoutPrefix.slice(rawTrigger?.length ?? 0).trim();
+  const musicPrefixCmd = parseMusicPrefixCommand(content, prefix);
+  if (musicPrefixCmd) {
+    const trigger = musicPrefixCmd.trigger;
+    const musicArg = musicPrefixCmd.arg;
     const guildMemberForVoice =
       message.member ?? (await message.guild.members.fetch(message.author.id).catch(() => null));
     const userVoiceChannel = guildMemberForVoice?.voice?.channel ?? null;
@@ -1761,6 +1782,7 @@ export async function handleMessageCreate(
       try {
         await joinGuildVoiceChannel(message.guild, userVoiceChannel, {
           textChannelId: message.channelId,
+          textChannel: message.channel,
           onLog: (s, d) => ctx.pushLog('music', s, d),
         });
         await message.reply(`🎧 Berhasil bergabung ke <#${userVoiceChannel.id}>.`).catch(() => undefined);
@@ -1782,7 +1804,7 @@ export async function handleMessageCreate(
 
     if (trigger === 'play' || trigger === 'p') {
       if (!musicArg) {
-        await message.reply(`Contoh penggunaan: \`${prefix}play https://youtu.be/...\` atau link Spotify / judul lagu.`).catch(() => undefined);
+        await message.reply(`Contoh penggunaan: \`${musicPrefixCmd.prefixUsed}p https://youtu.be/...\` atau link Spotify / judul lagu.`).catch(() => undefined);
         return;
       }
       if (!userVoiceChannel || !isVoiceChannelValid(userVoiceChannel)) {
@@ -1807,24 +1829,18 @@ export async function handleMessageCreate(
           return;
         }
         const snap = getMusicSnapshot(message.guild.id);
-        if (startedNow || added === 1) {
-          await message
-            .reply({
-              content:
-                added > 1
-                  ? `✅ Menambahkan **${added} lagu** dari playlist ke antrean di <#${session.voiceChannelId}>.`
-                  : startedNow
-                    ? `🎶 Mulai memutar **${tracks[0].title}**`
-                    : `➕ Ditambahkan ke antrean: **${tracks[0].title}**`,
-              embeds: startedNow ? [buildNowPlayingEmbed(snap)] : undefined,
-              components: startedNow ? buildMusicControlRows(snap) : undefined,
-            })
-            .catch(() => undefined);
-        } else {
-          await message
-            .reply(`✅ Menambahkan **${added} lagu** ke antrean di <#${session.voiceChannelId}>.`)
-            .catch(() => undefined);
-        }
+        await message
+          .reply({
+            content:
+              added > 1
+                ? `✅ **Added Playlist** — menambahkan **${added} lagu** ke antrean di <#${session.voiceChannelId}>${startedNow ? ` & mulai memutar **${tracks[0].title}**` : ''}.`
+                : startedNow
+                  ? `🎶 Mulai memutar **${tracks[0].title}**`
+                  : `➕ Ditambahkan ke antrean: **${tracks[0].title}**`,
+            embeds: startedNow ? [buildNowPlayingEmbed(snap)] : undefined,
+            components: startedNow ? buildMusicControlRows(snap) : undefined,
+          })
+          .catch(() => undefined);
       } catch (err) {
         const msg = err instanceof Error ? err.message : 'Gagal memutar lagu.';
         await message.reply(`❌ ${msg}`).catch(() => undefined);
@@ -1883,6 +1899,52 @@ export async function handleMessageCreate(
       await message.reply(r.message).catch(() => undefined);
       return;
     }
+    if (trigger === 'autoplay' || trigger === 'ap') {
+      const mode = musicArg.toLowerCase();
+      const r = controlMusic(
+        message.guild.id,
+        'autoplay',
+        mode === 'on' || mode === 'off' ? mode : undefined
+      );
+      await message.reply(r.message).catch(() => undefined);
+      return;
+    }
+  }
+
+  if (content.startsWith(prefix)) {
+    const withoutPrefix = content.slice(prefix.length).trim();
+    const [rawTrigger] = withoutPrefix.split(/\s+/);
+    const trigger = (rawTrigger ?? '').toLowerCase();
+
+    if (trigger === 'ping') {
+      const wsPing = Math.max(0, Math.round(client.ws.ping));
+      await message.reply(`Pong! Latensi ${wsPing}ms · Uptime ${ctx.getUptimeString()}`).catch(() => undefined);
+      ctx.pushLog('command', `${prefix}ping oleh ${message.author.tag}`, `${wsPing}ms`);
+      return;
+    }
+
+    if (trigger === 'help') {
+      const active = store.commands.filter((c) => c.enabled);
+      const list = active.map((c) => `\`${prefix}${c.trigger}\` — ${c.description}`).join('\n');
+      await message
+        .reply(list ? `**Custom Commands:**\n${list}` : 'Gunakan `/help` untuk daftar perintah lengkap.')
+        .catch(() => undefined);
+      return;
+    }
+
+    if (trigger === 'invites') {
+      const targetUser = message.mentions.users.first() ?? message.author;
+      const total = gData.inviteCounts[targetUser.id] ?? 0;
+      await message
+        .reply({
+          content: `✿ **Total Invite <@${targetUser.id}>:** **${total}** undangan tercatat.`,
+          allowedMentions: { parse: [] },
+        })
+        .catch(() => undefined);
+      return;
+    }
+
+    // Custom prefix commands continue below
 
     const custom = store.commands.find((c) => c.enabled && c.trigger.toLowerCase() === trigger);
     if (custom) {
@@ -1995,7 +2057,7 @@ export async function handleSlashCommand(
         { name: 'Utilitas', value: '`/ping`, `/help`, `/serverinfo`, `/userinfo`, `/poll`, `/say`' },
         { name: 'Panel & Setup', value: '`/set welcome`, `/set ticket`, `/set verify`, `/set order`, `/panel verif`, `/reset verif`, `/inviter`' },
         { name: 'Store & Pengumuman', value: '`/pricelist`, `/announcement`, `/edit-pesan`, `/qrist`, `/acc payment`' },
-        { name: 'Musik & Voice', value: '`/join`, `/leave`, `/play`, `/pause`, `/resume`, `/skip`, `/stop`, `/queue`, `/nowplaying`, `/volume`, `/loop`, `/shuffle`' },
+        { name: 'Musik & Voice', value: '`/join`, `/leave`, `/play`, `/pause`, `/resume`, `/skip`, `/stop`, `/queue`, `/nowplaying`, `/volume`, `/loop`, `/shuffle`, `/autoplay` (bisa juga pakai `m!p <link>`)' },
         { name: 'Moderasi & AutoMod', value: '`/warn`, `/warnings`, `/clear-warnings`, `/timeout`, `/untimeout`, `/kick`, `/ban`, `/unban`, `/modlogs`, `/case`, `/set-modlog`, `/set-modrole`, `/mod-config`, `/set-punishment`, `/hapus chat`' }
       );
     await interaction.reply({ embeds: [embed], flags: MessageFlags.Ephemeral });
@@ -3010,7 +3072,8 @@ export async function handleSlashCommand(
     interaction.commandName === 'nowplaying' ||
     interaction.commandName === 'volume' ||
     interaction.commandName === 'loop' ||
-    interaction.commandName === 'shuffle'
+    interaction.commandName === 'shuffle' ||
+    interaction.commandName === 'autoplay'
   ) {
     const resolveMemberVoiceChannel = async () => {
       const m = member && 'voice' in member
@@ -3037,6 +3100,7 @@ export async function handleSlashCommand(
       try {
         await joinGuildVoiceChannel(guild, targetVc, {
           textChannelId: interaction.channelId,
+          textChannel: interaction.channel,
           onLog: (s, d) => ctx.pushLog('music', s, d),
         });
         await interaction.editReply(`🎧 Berhasil masuk ke voice channel <#${targetVc.id}>! Gunakan \`/play <link/judul>\` untuk memutar lagu.`);
@@ -3134,6 +3198,13 @@ export async function handleSlashCommand(
       return;
     }
 
+    if (interaction.commandName === 'autoplay') {
+      const mode = interaction.options.getString('mode') ?? undefined;
+      const r = controlMusic(guild.id, 'autoplay', mode);
+      await interaction.reply({ content: r.message, flags: r.ok ? undefined : MessageFlags.Ephemeral });
+      return;
+    }
+
     const actionMap: Record<string, 'pause' | 'resume' | 'skip' | 'stop' | 'shuffle'> = {
       pause: 'pause',
       resume: 'resume',
@@ -3178,7 +3249,7 @@ export async function handleButton(
       });
       return;
     }
-    if (action === 'toggle' || action === 'skip' || action === 'loop' || action === 'stop') {
+    if (action === 'toggle' || action === 'skip' || action === 'loop' || action === 'stop' || action === 'autoplay' || action === 'shuffle') {
       const r = controlMusic(guild.id, action);
       if (!r.ok) {
         await interaction.reply({ content: r.message, flags: MessageFlags.Ephemeral });

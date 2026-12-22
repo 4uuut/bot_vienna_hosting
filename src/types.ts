@@ -290,6 +290,7 @@ export interface MusicGuildSnapshot {
   state: 'idle' | 'playing' | 'paused' | 'buffering';
   volume: number;
   loopMode: MusicLoopMode;
+  autoplay: boolean;
   nowPlaying: MusicTrackSummary | null;
   queue: MusicTrackSummary[];
   lastError: string | null;

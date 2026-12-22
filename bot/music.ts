@@ -1,10 +1,12 @@
 import crypto from 'node:crypto';
 import { spawn } from 'node:child_process';
 import type { ChildProcessWithoutNullStreams } from 'node:child_process';
+import { PassThrough } from 'node:stream';
 import {
   AudioPlayerStatus,
   NoSubscriberBehavior,
   StreamType,
+  VoiceConnectionDisconnectReason,
   VoiceConnectionStatus,
   createAudioPlayer,
   createAudioResource,
@@ -49,18 +51,26 @@ interface GuildMusicSession {
   voiceChannelId: string;
   voiceChannelName: string;
   textChannelId: string | null;
+  textChannel: TextBasedChannel | null;
   connection: VoiceConnection;
   player: AudioPlayer;
   currentResource: AudioResource | null;
   currentProcess: ChildProcessWithoutNullStreams | null;
   currentSourceStream: NodeJS.ReadableStream | null;
   nowPlaying: InternalTrack | null;
+  lastPlayedTrack: InternalTrack | null;
+  history: string[];
   queue: InternalTrack[];
   volume: number;
   loopMode: MusicLoopMode;
+  autoplay: boolean;
+  suppressAutoplayOnce: boolean;
+  autoplayInFlight: boolean;
   state: 'idle' | 'playing' | 'paused' | 'buffering';
   lastError: string | null;
   consecutiveErrors: number;
+  playbackGeneration: number;
+  isAdvancing: boolean;
   idleTimer: NodeJS.Timeout | null;
   destroyed: boolean;
   onLog?: MusicLogFn;
@@ -69,9 +79,17 @@ interface GuildMusicSession {
 
 const MAX_QUEUE_LENGTH = 100;
 const MAX_PLAYLIST_IMPORT = 25;
+const MAX_HISTORY_LENGTH = 50;
 const IDLE_DISCONNECT_MS = 5 * 60 * 1000;
 const SOUNDCLOUD_CLIENT_TTL_MS = 6 * 60 * 60 * 1000;
 const FFMPEG_PROTOCOL_WHITELIST = 'https,tls,tcp,crypto,http,httpproxy';
+const AUTOPLAY_FALLBACK_QUERIES = [
+  'lagu pop indonesia terbaru',
+  'lagu indonesia hits santai',
+  'dangdut koplo viral terbaru',
+  'acoustic indonesia popular',
+  'music chill trending indonesia',
+];
 
 const sessions = new Map<string, GuildMusicSession>();
 let sharedYtdl: Ytdl | null = null;
@@ -139,7 +157,7 @@ const DIRECT_AUDIO_EXT_RX = /\.(mp3|wav|ogg|opus|m4a|aac|flac|webm)(\?.*)?$/i;
 
 export type DetectedQueryKind =
   | { kind: 'youtube_video'; url: string }
-  | { kind: 'youtube_playlist'; url: string }
+  | { kind: 'youtube_playlist'; url: string; seedVideoId?: string; isRadio?: boolean }
   | { kind: 'spotify'; url: string; spotifyType: 'track' | 'playlist' | 'album' | 'short'; id: string | null }
   | { kind: 'soundcloud'; url: string }
   | { kind: 'direct_audio'; url: string }
@@ -170,9 +188,15 @@ export function detectMusicQueryKind(rawInput: string): DetectedQueryKind {
 
   if (YOUTUBE_HOSTS.has(host)) {
     const listId = parsed.searchParams.get('list');
-    const vidId = parseVideoId(parsed.toString());
-    if (listId && !vidId) {
-      return { kind: 'youtube_playlist', url: parsed.toString() };
+    const vidId = parseVideoId(parsed.toString()) || undefined;
+    const isRadio = Boolean(listId && /^RD/i.test(listId)) || parsed.searchParams.get('start_radio') === '1';
+    if (listId || isRadio) {
+      return {
+        kind: 'youtube_playlist',
+        url: parsed.toString(),
+        ...(vidId ? { seedVideoId: vidId } : {}),
+        ...(isRadio ? { isRadio: true } : {}),
+      };
     }
     return { kind: 'youtube_video', url: parsed.toString() };
   }
@@ -380,14 +404,19 @@ async function pickSoundCloudStreamUrl(
   const transcodings = track.media?.transcodings ?? [];
   if (transcodings.length === 0) return null;
 
-  // Prefer progressive MP3 first, then HLS MP3/AAC (ffmpeg handles both cleanly)
-  const ordered = [...transcodings].sort((a, b) => {
+  // Skip stub audio/mpegurl playlists (note: 'mpegurl'.includes('mpeg') is true!)
+  // Prefer progressive MP3 first, then HLS MP3 (not mpegurl), then HLS AAC/MP4.
+  const validTranscodings = transcodings.filter((t) => {
+    const mime = (t.format?.mime_type ?? '').toLowerCase();
+    return Boolean(t.url) && !mime.includes('mpegurl');
+  });
+  const ordered = [...validTranscodings].sort((a, b) => {
     const score = (t: SoundCloudTranscoding) => {
       const proto = t.format?.protocol ?? '';
-      const mime = t.format?.mime_type ?? '';
-      if (proto === 'progressive' && mime.includes('mpeg')) return 0;
+      const mime = (t.format?.mime_type ?? '').toLowerCase();
+      if (proto === 'progressive' && mime === 'audio/mpeg') return 0;
       if (proto === 'progressive') return 1;
-      if (proto === 'hls' && mime.includes('mpeg')) return 2;
+      if (proto === 'hls' && mime === 'audio/mpeg') return 2;
       if (proto === 'hls' && mime.includes('mp4')) return 3;
       return 4;
     };
@@ -750,6 +779,184 @@ function mapYouTubeVideoToTrack(
   };
 }
 
+async function resolveSingleYouTubeVideo(videoUrl: string, requestedBy: string): Promise<InternalTrack> {
+  try {
+    const info = await getYtdl().getInfo(videoUrl);
+    const d = info.videoDetails;
+    const durationSec = Number(d.lengthSeconds) > 0 ? Number(d.lengthSeconds) : null;
+    const thumb = d.thumbnails?.[d.thumbnails.length - 1]?.url ?? null;
+    const cleanTitle = (d.title || 'YouTube Audio').slice(0, 180);
+    return {
+      id: crypto.randomUUID().slice(0, 8),
+      title: cleanTitle,
+      artist: (d.author?.name || 'YouTube').slice(0, 120),
+      url: d.url || videoUrl,
+      source: 'youtube',
+      durationSec,
+      durationFormatted: formatSeconds(durationSec),
+      thumbnailUrl: thumb && isSafeHttpsUrl(thumb) ? thumb : null,
+      requestedBy,
+      audioLookupQuery: cleanSearchQuery(cleanTitle) || cleanTitle,
+    };
+  } catch {
+    const vid = await YouTube.getVideo(videoUrl).catch(() => null);
+    if (vid) {
+      const mapped = mapYouTubeVideoToTrack(vid, requestedBy);
+      if (mapped) return mapped;
+    }
+    const oRes = await fetch(
+      `https://www.youtube.com/oembed?url=${encodeURIComponent(videoUrl)}&format=json`,
+      { signal: AbortSignal.timeout(5000) }
+    ).catch(() => null);
+    if (oRes?.ok) {
+      const oData = (await oRes.json()) as { title?: string; author_name?: string; thumbnail_url?: string };
+      if (oData.title?.trim()) {
+        const title = oData.title.trim().slice(0, 180);
+        return {
+          id: crypto.randomUUID().slice(0, 8),
+          title,
+          artist: (oData.author_name ?? 'YouTube').slice(0, 120),
+          url: videoUrl,
+          source: 'youtube',
+          durationSec: null,
+          durationFormatted: 'LIVE / —',
+          thumbnailUrl: oData.thumbnail_url && isSafeHttpsUrl(oData.thumbnail_url) ? oData.thumbnail_url : null,
+          requestedBy,
+          audioLookupQuery: cleanSearchQuery(title) || title,
+        };
+      }
+    }
+    throw new Error('Video YouTube tidak ditemukan atau dibatasi usia/wilayah.');
+  }
+}
+
+function normalizeTrackKey(track: Pick<InternalTrack, 'title' | 'url'>): string {
+  return `${track.url.toLowerCase()}::${cleanSearchQuery(track.title).toLowerCase()}`;
+}
+
+async function searchSoundCloudCandidates(query: string, limit = 10): Promise<InternalTrack[]> {
+  const cleaned = cleanSearchQuery(query) || query.trim();
+  if (!cleaned) return [];
+  const clientId = await getSoundCloudClientId();
+  if (!clientId) return [];
+  try {
+    const apiUrl = `https://api-v2.soundcloud.com/search/tracks?q=${encodeURIComponent(cleaned)}&limit=${limit}&client_id=${encodeURIComponent(clientId)}`;
+    const res = await fetch(apiUrl, { signal: AbortSignal.timeout(7000) });
+    if (!res.ok) return [];
+    const data = (await res.json()) as { collection?: SoundCloudTrackObject[] };
+    const out: InternalTrack[] = [];
+    for (const sc of data.collection ?? []) {
+      if (!sc.title || !sc.media?.transcodings?.length || sc.policy === 'BLOCK' || sc.policy === 'SNIP') {
+        continue;
+      }
+      if ((sc.duration ?? 0) < 60_000) continue;
+      const durSec = typeof sc.duration === 'number' && sc.duration > 0 ? Math.round(sc.duration / 1000) : null;
+      const thumb = sc.artwork_url && isSafeHttpsUrl(sc.artwork_url) ? sc.artwork_url : null;
+      const title = sc.title.trim().slice(0, 180);
+      out.push({
+        id: crypto.randomUUID().slice(0, 8),
+        title,
+        artist: (sc.user?.username || 'SoundCloud').slice(0, 120),
+        url: sc.permalink_url && isSafeHttpsUrl(sc.permalink_url) ? sc.permalink_url : `https://soundcloud.com/search?q=${encodeURIComponent(cleaned)}`,
+        source: 'soundcloud',
+        durationSec: durSec,
+        durationFormatted: formatSeconds(durSec),
+        thumbnailUrl: thumb,
+        requestedBy: 'Autoplay (Otomatis)',
+        audioLookupQuery: `${title} ${sc.user?.username ?? ''}`.trim(),
+      });
+    }
+    return out;
+  } catch {
+    return [];
+  }
+}
+
+async function findRelatedTracks(
+  seedTrack: InternalTrack | null,
+  excludeKeys: Set<string>,
+  requestedBy: string,
+  maxCount = 1
+): Promise<InternalTrack[]> {
+  const seedTitle = seedTrack ? cleanSearchQuery(seedTrack.title) : '';
+  const seedArtist = seedTrack?.artist && !/^(youtube|spotify|soundcloud|streaming|audius)$/i.test(seedTrack.artist.trim())
+    ? seedTrack.artist.replace(/\s*(channel|official|vevo|music)$/i, '').trim()
+    : '';
+  const candidateQueries: string[] = [];
+  if (seedArtist) {
+    candidateQueries.push(`${seedArtist} lagu`);
+  }
+  if (seedTitle) {
+    candidateQueries.push(seedTitle.split(/\s+/).slice(0, 4).join(' '));
+  }
+  if (candidateQueries.length === 0) {
+    const startIdx = crypto.randomInt(0, AUTOPLAY_FALLBACK_QUERIES.length);
+    candidateQueries.push(AUTOPLAY_FALLBACK_QUERIES[startIdx]);
+    candidateQueries.push(AUTOPLAY_FALLBACK_QUERIES[(startIdx + 1) % AUTOPLAY_FALLBACK_QUERIES.length]);
+  }
+
+  const collected: InternalTrack[] = [];
+  const seenLocal = new Set(excludeKeys);
+
+  const acceptCandidate = (t: InternalTrack): boolean => {
+    const key = normalizeTrackKey(t);
+    const titleKey = cleanSearchQuery(t.title).toLowerCase();
+    if (seenLocal.has(key) || (titleKey && seenLocal.has(`title::${titleKey}`))) {
+      return false;
+    }
+    if (t.durationSec !== null && (t.durationSec < 60 || t.durationSec > 15 * 60)) {
+      return false;
+    }
+    seenLocal.add(key);
+    if (titleKey) seenLocal.add(`title::${titleKey}`);
+    collected.push({ ...t, requestedBy });
+    return true;
+  };
+
+  for (const q of candidateQueries) {
+    if (collected.length >= maxCount) break;
+    const ytResults = await YouTube.search(q, { limit: Math.max(12, maxCount + 4), type: 'video' }).catch(() => []);
+    const shuffledYt = [...ytResults];
+    for (let i = shuffledYt.length - 1; i > 0; i--) {
+      const j = crypto.randomInt(0, i + 1);
+      [shuffledYt[i], shuffledYt[j]] = [shuffledYt[j], shuffledYt[i]];
+    }
+    for (const vid of shuffledYt) {
+      if (collected.length >= maxCount) break;
+      const mapped = mapYouTubeVideoToTrack(vid, requestedBy);
+      if (mapped) acceptCandidate(mapped);
+    }
+
+    if (collected.length < maxCount) {
+      const scResults = await searchSoundCloudCandidates(q, 10);
+      for (const sc of scResults) {
+        if (collected.length >= maxCount) break;
+        acceptCandidate(sc);
+      }
+    }
+  }
+
+  // Last-resort fallback: pick from general popular Indonesian/chill queries if seed gave nothing
+  if (collected.length === 0) {
+    const fallbackQuery = AUTOPLAY_FALLBACK_QUERIES[crypto.randomInt(0, AUTOPLAY_FALLBACK_QUERIES.length)];
+    const ytFallback = await YouTube.search(fallbackQuery, { limit: 10, type: 'video' }).catch(() => []);
+    for (const vid of ytFallback) {
+      if (collected.length >= maxCount) break;
+      const mapped = mapYouTubeVideoToTrack(vid, requestedBy);
+      if (mapped) acceptCandidate(mapped);
+    }
+    if (collected.length === 0) {
+      const scFallback = await searchSoundCloudCandidates(fallbackQuery, 10);
+      for (const sc of scFallback) {
+        if (collected.length >= maxCount) break;
+        acceptCandidate(sc);
+      }
+    }
+  }
+
+  return collected.slice(0, maxCount);
+}
+
 export async function resolveMusicTracks(
   rawQuery: string,
   requestedBy: string
@@ -790,7 +997,33 @@ export async function resolveMusicTracks(
   }
 
   if (detected.kind === 'youtube_playlist') {
-    const playlist = await YouTube.getPlaylist(detected.url, { fetchAll: false });
+    // Normal YouTube playlist: fetch directly first
+    if (!detected.isRadio) {
+      const playlist = await YouTube.getPlaylist(detected.url, { fetchAll: false }).catch(() => null);
+      const videos = playlist?.videos?.slice(0, MAX_PLAYLIST_IMPORT) ?? [];
+      const tracks = videos
+        .map((v) => mapYouTubeVideoToTrack(v, requestedBy))
+        .filter((t): t is InternalTrack => t !== null);
+      if (tracks.length > 0) {
+        return tracks;
+      }
+    }
+
+    // Radio/Mix URL (list=RD... / start_radio=1) or failed playlist with seed video ID:
+    // resolve the seed song first and build a related Mix playlist automatically!
+    if (detected.seedVideoId) {
+      const seedUrl = `https://www.youtube.com/watch?v=${detected.seedVideoId}`;
+      const seedTrack = await resolveSingleYouTubeVideo(seedUrl, requestedBy);
+      const exclude = new Set<string>([
+        normalizeTrackKey(seedTrack),
+        `title::${cleanSearchQuery(seedTrack.title).toLowerCase()}`,
+      ]);
+      const related = await findRelatedTracks(seedTrack, exclude, requestedBy, 12).catch(() => []);
+      return [seedTrack, ...related];
+    }
+
+    // Last try for playlist-only radio URL without seed video ID
+    const playlist = await YouTube.getPlaylist(detected.url, { fetchAll: false }).catch(() => null);
     const videos = playlist?.videos?.slice(0, MAX_PLAYLIST_IMPORT) ?? [];
     const tracks = videos
       .map((v) => mapYouTubeVideoToTrack(v, requestedBy))
@@ -802,59 +1035,7 @@ export async function resolveMusicTracks(
   }
 
   if (detected.kind === 'youtube_video') {
-    try {
-      const info = await getYtdl().getInfo(detected.url);
-      const d = info.videoDetails;
-      const durationSec = Number(d.lengthSeconds) > 0 ? Number(d.lengthSeconds) : null;
-      const thumb = d.thumbnails?.[d.thumbnails.length - 1]?.url ?? null;
-      const cleanTitle = (d.title || 'YouTube Audio').slice(0, 180);
-      return [
-        {
-          id: crypto.randomUUID().slice(0, 8),
-          title: cleanTitle,
-          artist: (d.author?.name || 'YouTube').slice(0, 120),
-          url: d.url || detected.url,
-          source: 'youtube',
-          durationSec,
-          durationFormatted: formatSeconds(durationSec),
-          thumbnailUrl: thumb && isSafeHttpsUrl(thumb) ? thumb : null,
-          requestedBy,
-          audioLookupQuery: cleanSearchQuery(cleanTitle) || cleanTitle,
-        },
-      ];
-    } catch {
-      // Fall back to metadata lookup via youtube-sr or oEmbed so SoundCloud fallback can play it!
-      const vid = await YouTube.getVideo(detected.url).catch(() => null);
-      if (vid) {
-        const mapped = mapYouTubeVideoToTrack(vid, requestedBy);
-        if (mapped) return [mapped];
-      }
-      const oRes = await fetch(
-        `https://www.youtube.com/oembed?url=${encodeURIComponent(detected.url)}&format=json`,
-        { signal: AbortSignal.timeout(5000) }
-      ).catch(() => null);
-      if (oRes?.ok) {
-        const oData = (await oRes.json()) as { title?: string; author_name?: string; thumbnail_url?: string };
-        if (oData.title?.trim()) {
-          const title = oData.title.trim().slice(0, 180);
-          return [
-            {
-              id: crypto.randomUUID().slice(0, 8),
-              title,
-              artist: (oData.author_name ?? 'YouTube').slice(0, 120),
-              url: detected.url,
-              source: 'youtube',
-              durationSec: null,
-              durationFormatted: 'LIVE / —',
-              thumbnailUrl: oData.thumbnail_url && isSafeHttpsUrl(oData.thumbnail_url) ? oData.thumbnail_url : null,
-              requestedBy,
-              audioLookupQuery: cleanSearchQuery(title) || title,
-            },
-          ];
-        }
-      }
-      throw new Error('Video YouTube tidak ditemukan atau dibatasi usia/wilayah.');
-    }
+    return [await resolveSingleYouTubeVideo(detected.url, requestedBy)];
   }
 
   // Plain text search: prefer YouTube metadata for great thumbnails/titles, with SoundCloud fallback
@@ -929,90 +1110,128 @@ function scheduleIdleDisconnect(session: GuildMusicSession): void {
   session.idleTimer.unref?.();
 }
 
-function spawnFfmpegPcmResource(
+export function buildFfmpegOpusArgs(
+  input:
+    | { kind: 'pipe' }
+    | { kind: 'url'; url: string }
+    | { kind: 'test_tone' },
+  volumePercent: number
+): string[] {
+  const volFactor = Math.max(0.01, Math.min(1.5, volumePercent / 100)).toFixed(2);
+  const opusTail = [
+    '-vn',
+    '-c:a',
+    'libopus',
+    '-b:a',
+    '128k',
+    '-vbr',
+    'on',
+    '-compression_level',
+    '5',
+    '-ar',
+    '48000',
+    '-ac',
+    '2',
+    '-f',
+    'ogg',
+    '-page_duration',
+    '20000',
+    'pipe:1',
+  ];
+
+  if (input.kind === 'pipe') {
+    return ['-loglevel', 'error', '-i', 'pipe:0', '-af', `volume=${volFactor}`, ...opusTail];
+  }
+
+  if (input.kind === 'test_tone') {
+    return [
+      '-loglevel',
+      'error',
+      '-f',
+      'lavfi',
+      '-i',
+      'sine=frequency=523.25:duration=2.5',
+      '-af',
+      'volume=0.35,afade=t=in:ss=0:d=0.2,afade=t=out:st=2.0:d=0.5',
+      ...opusTail,
+    ];
+  }
+
+  const isHls = /\.m3u8(\?.*)?$/i.test(input.url) || /\/playlist\.m3u8/i.test(input.url);
+  // FFmpeg 4.4's HLS demuxer drops segments if -reconnect_streamed is enabled; only use reconnect for direct HTTP files.
+  const netArgs = isHls
+    ? ['-rw_timeout', '15000000', '-http_seekable', '0']
+    : [
+        '-reconnect',
+        '1',
+        '-reconnect_streamed',
+        '1',
+        '-reconnect_on_network_error',
+        '1',
+        '-reconnect_on_http_error',
+        '4xx,5xx',
+        '-reconnect_delay_max',
+        '5',
+        '-rw_timeout',
+        '15000000',
+      ];
+
+  return [
+    '-loglevel',
+    'error',
+    '-user_agent',
+    'Mozilla/5.0 (compatible; ViennaBot/1.0)',
+    ...netArgs,
+    '-protocol_whitelist',
+    FFMPEG_PROTOCOL_WHITELIST,
+    '-i',
+    input.url,
+    '-af',
+    `volume=${volFactor}`,
+    ...opusTail,
+  ];
+}
+
+async function spawnVerifiedOpusResource(
   session: GuildMusicSession,
   input:
     | { kind: 'pipe'; stream: NodeJS.ReadableStream }
     | { kind: 'url'; url: string }
-    | { kind: 'test_tone' }
-): AudioResource {
-  const args =
-    input.kind === 'pipe'
-      ? [
-          '-loglevel',
-          'error',
-          '-i',
-          'pipe:0',
-          '-vn',
-          '-f',
-          's16le',
-          '-ar',
-          '48000',
-          '-ac',
-          '2',
-          'pipe:1',
-        ]
-      : input.kind === 'test_tone'
-        ? [
-            '-loglevel',
-            'error',
-            '-f',
-            'lavfi',
-            '-i',
-            'sine=frequency=523.25:duration=2.5',
-            '-af',
-            'volume=0.35,afade=t=in:ss=0:d=0.2,afade=t=out:st=2.0:d=0.5',
-            '-f',
-            's16le',
-            '-ar',
-            '48000',
-            '-ac',
-            '2',
-            'pipe:1',
-          ]
-        : [
-            '-loglevel',
-            'error',
-            '-reconnect',
-            '1',
-            '-reconnect_streamed',
-            '1',
-            '-reconnect_delay_max',
-            '5',
-            '-protocol_whitelist',
-            FFMPEG_PROTOCOL_WHITELIST,
-            '-i',
-            input.url,
-            '-vn',
-            '-f',
-            's16le',
-            '-ar',
-            '48000',
-            '-ac',
-            '2',
-            'pipe:1',
-          ];
+    | { kind: 'test_tone' },
+  generation?: number
+): Promise<AudioResource> {
+  const args = buildFfmpegOpusArgs(
+    input.kind === 'pipe' ? { kind: 'pipe' } : input,
+    session.volume
+  );
 
   const ffmpeg = spawn('ffmpeg', args, {
     shell: false,
     stdio: ['pipe', 'pipe', 'pipe'],
   });
 
-  session.currentProcess = ffmpeg;
+  const passthrough = new PassThrough();
   let stderrTail = '';
+  let exited = false;
+  let sourceFailed: string | null = null;
+
+  session.currentProcess = ffmpeg;
 
   ffmpeg.on('error', (err) => {
+    if (generation !== undefined && generation !== session.playbackGeneration) return;
     session.lastError = `FFmpeg gagal dijalankan: ${err.message}`;
     session.onLog?.('FFmpeg error', err.message);
   });
 
   ffmpeg.stderr.on('data', (chunk: Buffer) => {
-    stderrTail = (stderrTail + chunk.toString('utf8')).slice(-300);
+    stderrTail = (stderrTail + chunk.toString('utf8')).slice(-400);
   });
 
   ffmpeg.on('close', (code) => {
+    exited = true;
+    if (generation !== undefined && generation !== session.playbackGeneration) return;
     if (code && code !== 0 && !session.destroyed && session.currentProcess === ffmpeg) {
-      const detail = stderrTail.trim() || `FFmpeg exited with code ${code}`;
+      const detail = stderrTail.trim() || sourceFailed || `FFmpeg exited with code ${code}`;
       session.lastError = detail;
       session.onLog?.('Audio stream berhenti error', detail);
     }
@@ -1025,6 +1244,8 @@ function spawnFfmpegPcmResource(
   if (input.kind === 'pipe') {
     session.currentSourceStream = input.stream;
     input.stream.on('error', (err) => {
+      sourceFailed = err.message;
+      if (generation !== undefined && generation !== session.playbackGeneration) return;
       session.lastError = `Stream audio terputus: ${err.message}`;
       try {
         ffmpeg.kill('SIGKILL');
@@ -1037,26 +1258,98 @@ function spawnFfmpegPcmResource(
     ffmpeg.stdin.end();
   }
 
-  const resource = createAudioResource(ffmpeg.stdout, {
-    inputType: StreamType.Raw,
-    inlineVolume: true,
+  // First-chunk watchdog: confirm FFmpeg actually delivers playable Ogg/Opus bytes before claiming "Playing".
+  // This catches silent HTTP 403 / empty HLS / stalled YouTube downloads so fallback kicks in automatically!
+  const firstChunk = await new Promise<Buffer>((resolve, reject) => {
+    let settled = false;
+    const finish = (err: Error | null, chunk?: Buffer) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      ffmpeg.stdout.off('data', onData);
+      ffmpeg.off('close', onClose);
+      ffmpeg.off('error', onError);
+      if (err) reject(err);
+      else resolve(chunk!);
+    };
+
+    const onData = (chunk: Buffer) => {
+      if (chunk.length > 0) finish(null, chunk);
+    };
+    const onClose = (code: number | null) => {
+      const detail = stderrTail.trim() || sourceFailed || `Stream kosong (code ${code ?? 'unknown'})`;
+      finish(new Error(detail));
+    };
+    const onError = (err: Error) => finish(err);
+    const timer = setTimeout(() => {
+      finish(new Error('Timeout menunggu data audio (8 detik)'));
+    }, 8000);
+    timer.unref?.();
+
+    ffmpeg.stdout.on('data', onData);
+    ffmpeg.on('close', onClose);
+    ffmpeg.on('error', onError);
+  }).catch((err: unknown) => {
+    try {
+      ffmpeg.kill('SIGKILL');
+    } catch {
+      // Ignore
+    }
+    if (session.currentProcess === ffmpeg) {
+      session.currentProcess = null;
+    }
+    if (input.kind === 'pipe' && session.currentSourceStream === input.stream) {
+      try {
+        (input.stream as { destroy?: () => void }).destroy?.();
+      } catch {
+        // Ignore
+      }
+      session.currentSourceStream = null;
+    }
+    passthrough.destroy();
+    throw err instanceof Error ? err : new Error(String(err));
   });
-  resource.volume?.setVolume(session.volume / 100);
+
+  if (
+    session.destroyed ||
+    exited ||
+    (generation !== undefined && generation !== session.playbackGeneration)
+  ) {
+    try {
+      ffmpeg.kill('SIGKILL');
+    } catch {
+      // Ignore
+    }
+    passthrough.destroy();
+    throw new Error('Pemutaran dibatalkan karena lagu berganti.');
+  }
+
+  passthrough.write(firstChunk);
+  ffmpeg.stdout.pipe(passthrough);
+
+  const resource = createAudioResource(passthrough, {
+    inputType: StreamType.OggOpus,
+    inlineVolume: false,
+    silencePaddingFrames: 5,
+  });
   session.currentResource = resource;
   return resource;
 }
 
 async function resolvePlayableResource(
   session: GuildMusicSession,
-  track: InternalTrack
+  track: InternalTrack,
+  generation: number
 ): Promise<{ resource: AudioResource; engineLabel: string }> {
+  const stillCurrent = () => !session.destroyed && generation === session.playbackGeneration;
+
   // 1. Direct HTTPS audio file / stream
   if (track.source === 'direct') {
     if (!isSafeHttpsUrl(track.url)) {
       throw new Error('URL audio langsung tidak aman.');
     }
     return {
-      resource: spawnFfmpegPcmResource(session, { kind: 'url', url: track.url }),
+      resource: await spawnVerifiedOpusResource(session, { kind: 'url', url: track.url }, generation),
       engineLabel: 'Direct Audio',
     };
   }
@@ -1064,11 +1357,16 @@ async function resolvePlayableResource(
   // 2. Direct SoundCloud link -> native SoundCloud stream first!
   if (track.source === 'soundcloud' && isSafeHttpsUrl(track.url) && SOUNDCLOUD_HOSTS.has(new URL(track.url).hostname.toLowerCase())) {
     const scDirect = await resolveSoundCloudStreamByUrl(track.url);
+    if (!stillCurrent()) throw new Error('Pemutaran dibatalkan.');
     if (scDirect?.streamUrl) {
-      return {
-        resource: spawnFfmpegPcmResource(session, { kind: 'url', url: scDirect.streamUrl }),
-        engineLabel: 'SoundCloud',
-      };
+      try {
+        return {
+          resource: await spawnVerifiedOpusResource(session, { kind: 'url', url: scDirect.streamUrl }, generation),
+          engineLabel: 'SoundCloud',
+        };
+      } catch {
+        // Fall through to search fallbacks
+      }
     }
   }
 
@@ -1077,11 +1375,12 @@ async function resolvePlayableResource(
   const attemptYouTube = async (ytUrl: string): Promise<AudioResource> => {
     const ytdl = getYtdl();
     const info = await ytdl.getInfo(ytUrl);
+    if (!stillCurrent()) throw new Error('Pemutaran dibatalkan.');
     const audioStream = ytdl.download(info, {
       quality: Quality.HighestAudio,
       filter: { hasAudio: true, hasVideo: false },
     });
-    return spawnFfmpegPcmResource(session, { kind: 'pipe', stream: audioStream });
+    return spawnVerifiedOpusResource(session, { kind: 'pipe', stream: audioStream }, generation);
   };
 
   let ytFailureReason = '';
@@ -1095,6 +1394,7 @@ async function resolvePlayableResource(
   } else if (lookupQuery) {
     try {
       const found = await YouTube.searchOne(lookupQuery);
+      if (!stillCurrent()) throw new Error('Pemutaran dibatalkan.');
       if (found?.url) {
         if (!track.thumbnailUrl && found.thumbnail?.url && isSafeHttpsUrl(found.thumbnail.url)) {
           track.thumbnailUrl = found.thumbnail.url;
@@ -1111,9 +1411,12 @@ async function resolvePlayableResource(
     }
   }
 
+  if (!stillCurrent()) throw new Error('Pemutaran dibatalkan.');
+
   // 4. Fallback #1: SoundCloud full-track HLS/MP3 (never blocked by YouTube bot-check!)
   if (lookupQuery) {
     const scFallback = await searchSoundCloudStream(lookupQuery);
+    if (!stillCurrent()) throw new Error('Pemutaran dibatalkan.');
     if (scFallback?.streamUrl) {
       if (!track.thumbnailUrl && scFallback.track.artwork_url && isSafeHttpsUrl(scFallback.track.artwork_url)) {
         track.thumbnailUrl = scFallback.track.artwork_url;
@@ -1122,16 +1425,23 @@ async function resolvePlayableResource(
         track.durationSec = Math.round(scFallback.track.duration / 1000);
         track.durationFormatted = formatSeconds(track.durationSec);
       }
-      return {
-        resource: spawnFfmpegPcmResource(session, { kind: 'url', url: scFallback.streamUrl }),
-        engineLabel: 'SoundCloud',
-      };
+      try {
+        return {
+          resource: await spawnVerifiedOpusResource(session, { kind: 'url', url: scFallback.streamUrl }, generation),
+          engineLabel: 'SoundCloud',
+        };
+      } catch {
+        // Continue to Audius fallback if this SoundCloud stream failed to yield audio bytes
+      }
     }
   }
+
+  if (!stillCurrent()) throw new Error('Pemutaran dibatalkan.');
 
   // 5. Fallback #2: Audius open streaming API
   if (lookupQuery) {
     const audiusFallback = await searchAudiusStream(lookupQuery);
+    if (!stillCurrent()) throw new Error('Pemutaran dibatalkan.');
     if (audiusFallback?.streamUrl) {
       if (!track.thumbnailUrl && audiusFallback.thumb) {
         track.thumbnailUrl = audiusFallback.thumb;
@@ -1141,7 +1451,7 @@ async function resolvePlayableResource(
         track.durationFormatted = formatSeconds(audiusFallback.durationSec);
       }
       return {
-        resource: spawnFfmpegPcmResource(session, { kind: 'url', url: audiusFallback.streamUrl }),
+        resource: await spawnVerifiedOpusResource(session, { kind: 'url', url: audiusFallback.streamUrl }, generation),
         engineLabel: 'Audius',
       };
     }
@@ -1154,50 +1464,127 @@ async function resolvePlayableResource(
   );
 }
 
+function recordPlayedHistory(session: GuildMusicSession, track: InternalTrack): void {
+  if (track.id === 'test-tone') return;
+  session.lastPlayedTrack = track;
+  const key = normalizeTrackKey(track);
+  const titleKey = `title::${cleanSearchQuery(track.title).toLowerCase()}`;
+  session.history.push(key);
+  if (titleKey !== 'title::') session.history.push(titleKey);
+  if (session.history.length > MAX_HISTORY_LENGTH * 2) {
+    session.history = session.history.slice(-MAX_HISTORY_LENGTH * 2);
+  }
+}
+
+async function notifyAutoplayTrack(session: GuildMusicSession): Promise<void> {
+  const ch = session.textChannel as { send?: (payload: Record<string, unknown>) => Promise<unknown> } | null;
+  if (!ch || typeof ch.send !== 'function' || !session.nowPlaying) return;
+  const snap = getMusicSnapshot(session.guildId);
+  await ch
+    .send({
+      content: `📻 **Autoplay** memutar lagu otomatis: **${session.nowPlaying.title}**`,
+      embeds: [buildNowPlayingEmbed(snap)],
+      components: buildMusicControlRows(snap),
+    })
+    .catch(() => undefined);
+}
+
 async function playNextTrack(session: GuildMusicSession): Promise<string | null> {
   if (session.destroyed) return 'Sesi voice sudah berakhir.';
+  const generation = ++session.playbackGeneration;
+  session.isAdvancing = true;
   cleanupCurrentStream(session);
 
-  const next = session.queue.shift() ?? null;
-  if (!next) {
-    session.nowPlaying = null;
-    session.state = 'idle';
-    scheduleIdleDisconnect(session);
-    return null;
-  }
-
-  clearIdleTimer(session);
-  session.nowPlaying = next;
-  session.state = 'buffering';
-  session.lastError = null;
-
   try {
-    const { resource, engineLabel } = await resolvePlayableResource(session, next);
-    if (session.destroyed) {
+    let next = session.queue.shift() ?? null;
+    let startedViaAutoplay = false;
+
+    if (!next) {
+      const canAutoplay =
+        session.autoplay &&
+        !session.suppressAutoplayOnce &&
+        !session.autoplayInFlight &&
+        session.lastPlayedTrack?.id !== 'test-tone';
+
+      if (canAutoplay) {
+        session.autoplayInFlight = true;
+        try {
+          const picked = await findRelatedTracks(
+            session.lastPlayedTrack,
+            new Set(session.history),
+            'Autoplay (Otomatis)',
+            1
+          );
+          if (picked[0] && !session.destroyed && generation === session.playbackGeneration && session.queue.length === 0) {
+            next = picked[0];
+            startedViaAutoplay = true;
+          }
+        } catch {
+          // Ignore autoplay lookup failure and fall back to idle
+        } finally {
+          session.autoplayInFlight = false;
+        }
+      }
+      if (generation === session.playbackGeneration) {
+        session.suppressAutoplayOnce = false;
+      }
+    }
+
+    if (generation !== session.playbackGeneration || session.destroyed) {
+      return null;
+    }
+
+    if (!next) {
+      session.nowPlaying = null;
+      session.state = 'idle';
+      scheduleIdleDisconnect(session);
+      return null;
+    }
+
+    clearIdleTimer(session);
+    session.nowPlaying = next;
+    session.state = 'buffering';
+    session.lastError = null;
+    recordPlayedHistory(session, next);
+
+    try {
+      const { resource, engineLabel } = await resolvePlayableResource(session, next, generation);
+      if (session.destroyed || generation !== session.playbackGeneration) {
+        cleanupCurrentStream(session);
+        return null;
+      }
+      session.player.play(resource);
+      session.state = 'playing';
+      session.consecutiveErrors = 0;
+      session.onLog?.(
+        `${startedViaAutoplay ? 'Autoplay: ' : 'Memutar: '}${next.title}`,
+        `via ${engineLabel} • ${next.requestedBy} • #${session.voiceChannelName}`
+      );
+      if (startedViaAutoplay) {
+        void notifyAutoplayTrack(session);
+      }
+      return null;
+    } catch (err) {
+      if (session.destroyed || generation !== session.playbackGeneration) {
+        return null;
+      }
+      const msg = err instanceof Error ? err.message : String(err);
+      session.lastError = msg;
+      session.consecutiveErrors += 1;
+      session.onLog?.('Gagal memutar lagu', `${next.title}: ${msg}`);
       cleanupCurrentStream(session);
-      return 'Sesi voice sudah berakhir.';
+      if (session.consecutiveErrors < 3 && (session.queue.length > 0 || (session.autoplay && !session.suppressAutoplayOnce))) {
+        return await playNextTrack(session);
+      }
+      session.nowPlaying = null;
+      session.state = 'idle';
+      scheduleIdleDisconnect(session);
+      return msg;
     }
-    session.player.play(resource);
-    session.state = 'playing';
-    session.consecutiveErrors = 0;
-    session.onLog?.(
-      `Memutar: ${next.title}`,
-      `via ${engineLabel} • ${next.requestedBy} • #${session.voiceChannelName}`
-    );
-    return null;
-  } catch (err) {
-    const msg = err instanceof Error ? err.message : String(err);
-    session.lastError = msg;
-    session.consecutiveErrors += 1;
-    session.onLog?.('Gagal memutar lagu', `${next.title}: ${msg}`);
-    cleanupCurrentStream(session);
-    if (session.consecutiveErrors < 3 && session.queue.length > 0) {
-      return playNextTrack(session);
+  } finally {
+    if (generation === session.playbackGeneration) {
+      session.isAdvancing = false;
     }
-    session.nowPlaying = null;
-    session.state = 'idle';
-    scheduleIdleDisconnect(session);
-    return msg;
   }
 }
 
@@ -1207,6 +1594,7 @@ export async function playVoiceTestTone(
   onLog?: MusicLogFn
 ): Promise<MusicGuildSnapshot> {
   const session = await joinGuildVoiceChannel(guild, voiceChannel, { onLog });
+  const generation = ++session.playbackGeneration;
   cleanupCurrentStream(session);
   clearIdleTimer(session);
   session.nowPlaying = {
@@ -1220,17 +1608,63 @@ export async function playVoiceTestTone(
     thumbnailUrl: null,
     requestedBy: 'Diagnostik Audio',
   };
-  const resource = spawnFfmpegPcmResource(session, { kind: 'test_tone' });
+  const resource = await spawnVerifiedOpusResource(session, { kind: 'test_tone' }, generation);
   session.player.play(resource);
   session.state = 'playing';
   session.onLog?.('Tes nada audio diputar', `#${voiceChannel.name}`);
   return getMusicSnapshot(guild.id);
 }
 
+function attachConnectionListeners(session: GuildMusicSession, connection: VoiceConnection): void {
+  connection.on(VoiceConnectionStatus.Disconnected, async (_oldState, newState) => {
+    if (session.destroyed || session.connection !== connection) return;
+
+    const isForcedClose =
+      newState.reason === VoiceConnectionDisconnectReason.WebSocketClose && newState.closeCode === 4014;
+
+    if (isForcedClose) {
+      // Wait briefly in case Discord is moving the bot to another voice channel.
+      try {
+        await entersState(connection, VoiceConnectionStatus.Connecting, 5000);
+        return;
+      } catch {
+        leaveGuildVoice(session.guildId);
+        return;
+      }
+    }
+
+    try {
+      await Promise.race([
+        entersState(connection, VoiceConnectionStatus.Signalling, 5000),
+        entersState(connection, VoiceConnectionStatus.Connecting, 5000),
+      ]);
+    } catch {
+      if (session.destroyed || session.connection !== connection) return;
+      if (connection.rejoinAttempts < 3) {
+        session.onLog?.('Menghubungkan ulang voice...', `Percobaan ${connection.rejoinAttempts + 1} di #${session.voiceChannelName}`);
+        connection.rejoin();
+        try {
+          await entersState(connection, VoiceConnectionStatus.Ready, 10_000);
+          return;
+        } catch {
+          // Fall through to leave cleanly
+        }
+      }
+      leaveGuildVoice(session.guildId);
+    }
+  });
+
+  connection.on('error', (err) => {
+    if (session.destroyed || session.connection !== connection) return;
+    session.lastError = `Voice connection error: ${err.message}`;
+    session.onLog?.('Voice connection error', err.message);
+  });
+}
+
 export async function joinGuildVoiceChannel(
   guild: Guild,
   voiceChannel: VoiceBasedChannel,
-  options?: { textChannelId?: string | null; onLog?: MusicLogFn }
+  options?: { textChannelId?: string | null; textChannel?: TextBasedChannel | null; onLog?: MusicLogFn }
 ): Promise<GuildMusicSession> {
   ensureSodiumReady();
 
@@ -1256,6 +1690,9 @@ export async function joinGuildVoiceChannel(
     if (options?.textChannelId !== undefined) {
       existing.textChannelId = options.textChannelId;
     }
+    if (options?.textChannel) {
+      existing.textChannel = options.textChannel;
+    }
     if (options?.onLog) {
       existing.onLog = options.onLog;
     }
@@ -1268,7 +1705,9 @@ export async function joinGuildVoiceChannel(
         selfMute: false,
       });
       existing.connection = moved;
+      attachConnectionListeners(existing, moved);
       moved.subscribe(existing.player);
+      await entersState(moved, VoiceConnectionStatus.Ready, 15_000).catch(() => undefined);
     }
     if (voiceChannel.type === ChannelType.GuildStageVoice) {
       await guild.members.me?.voice?.setSuppressed(false).catch(() => undefined);
@@ -1285,26 +1724,37 @@ export async function joinGuildVoiceChannel(
   });
 
   const player = createAudioPlayer({
-    behaviors: { noSubscriber: NoSubscriberBehavior.Play },
+    behaviors: {
+      noSubscriber: NoSubscriberBehavior.Play,
+      maxMissedFrames: 25,
+    },
   });
 
   const session: GuildMusicSession = {
     guildId: guild.id,
     voiceChannelId: voiceChannel.id,
     voiceChannelName: voiceChannel.name,
-    textChannelId: options?.textChannelId ?? null,
+    textChannelId: options?.textChannel?.id ?? options?.textChannelId ?? null,
+    textChannel: options?.textChannel ?? null,
     connection,
     player,
     currentResource: null,
     currentProcess: null,
     currentSourceStream: null,
     nowPlaying: null,
+    lastPlayedTrack: null,
+    history: [],
     queue: [],
     volume: 85,
     loopMode: 'off',
+    autoplay: true,
+    suppressAutoplayOnce: false,
+    autoplayInFlight: false,
     state: 'idle',
     lastError: null,
     consecutiveErrors: 0,
+    playbackGeneration: 0,
+    isAdvancing: false,
     idleTimer: null,
     destroyed: false,
     onLog: options?.onLog,
@@ -1312,23 +1762,8 @@ export async function joinGuildVoiceChannel(
   };
 
   sessions.set(guild.id, session);
+  attachConnectionListeners(session, connection);
   connection.subscribe(player);
-
-  connection.on(VoiceConnectionStatus.Disconnected, async () => {
-    try {
-      await Promise.race([
-        entersState(connection, VoiceConnectionStatus.Signalling, 5000),
-        entersState(connection, VoiceConnectionStatus.Connecting, 5000),
-      ]);
-    } catch {
-      leaveGuildVoice(guild.id);
-    }
-  });
-
-  connection.on('error', (err) => {
-    session.lastError = `Voice connection error: ${err.message}`;
-    session.onLog?.('Voice connection error', err.message);
-  });
 
   player.on(AudioPlayerStatus.Playing, () => {
     if (!session.destroyed) {
@@ -1343,7 +1778,7 @@ export async function joinGuildVoiceChannel(
   });
 
   player.on(AudioPlayerStatus.Idle, () => {
-    if (session.destroyed) return;
+    if (session.destroyed || session.isAdvancing) return;
     const finished = session.nowPlaying;
     if (finished && finished.id !== 'test-tone') {
       if (session.loopMode === 'track') {
@@ -1356,14 +1791,14 @@ export async function joinGuildVoiceChannel(
   });
 
   player.on('error', (err) => {
-    if (session.destroyed) return;
+    if (session.destroyed || session.isAdvancing) return;
     session.lastError = `Pemutar audio error: ${err.message}`;
     session.onLog?.('Error pemutar audio', err.message);
     void playNextTrack(session);
   });
 
   try {
-    await entersState(connection, VoiceConnectionStatus.Ready, 15_000);
+    await entersState(connection, VoiceConnectionStatus.Ready, 20_000);
     if (voiceChannel.type === ChannelType.GuildStageVoice) {
       await guild.members.me?.voice?.setSuppressed(false).catch(() => undefined);
     }
@@ -1416,6 +1851,7 @@ export async function enqueueAndPlayTracks(
 ): Promise<{ session: GuildMusicSession; added: number; startedNow: boolean; playError: string | null }> {
   const session = await joinGuildVoiceChannel(guild, voiceChannel, {
     textChannelId: options?.textChannel?.id ?? undefined,
+    textChannel: options?.textChannel ?? null,
     onLog: options?.onLog,
   });
 
@@ -1425,6 +1861,7 @@ export async function enqueueAndPlayTracks(
   }
 
   const toAdd = tracks.slice(0, remainingSlots);
+  session.suppressAutoplayOnce = false;
   session.queue.push(...toAdd);
   clearIdleTimer(session);
 
@@ -1444,7 +1881,7 @@ export async function enqueueAndPlayTracks(
 
 export function controlMusic(
   guildId: string,
-  action: 'pause' | 'resume' | 'toggle' | 'skip' | 'stop' | 'shuffle' | 'loop' | 'volume' | 'remove',
+  action: 'pause' | 'resume' | 'toggle' | 'skip' | 'stop' | 'shuffle' | 'loop' | 'autoplay' | 'volume' | 'remove',
   value?: string | number,
   index?: number
 ): { ok: boolean; message: string; snapshot: MusicGuildSnapshot } {
@@ -1480,17 +1917,25 @@ export function controlMusic(
 
     case 'skip': {
       const skipped = session.nowPlaying?.title ?? 'lagu';
+      session.suppressAutoplayOnce = false;
       if (session.loopMode === 'track') {
         session.loopMode = 'off';
       }
+      session.playbackGeneration += 1;
+      // Set isAdvancing before player.stop(true) so synchronous Idle emission does not double-skip.
+      session.isAdvancing = true;
       cleanupCurrentStream(session);
       session.player.stop(true);
+      void playNextTrack(session);
       return { ok: true, message: `Melewati **${skipped}**.`, snapshot: getMusicSnapshot(guildId) };
     }
 
     case 'stop':
+      session.playbackGeneration += 1;
+      session.isAdvancing = false;
       session.queue = [];
       session.loopMode = 'off';
+      session.suppressAutoplayOnce = true;
       session.nowPlaying = null;
       session.state = 'idle';
       cleanupCurrentStream(session);
@@ -1523,6 +1968,29 @@ export function controlMusic(
       return { ok: true, message: `Mode loop: **${label}**.`, snapshot: getMusicSnapshot(guildId) };
     }
 
+    case 'autoplay': {
+      const requested = typeof value === 'string' ? value.toLowerCase() : null;
+      if (requested === 'on' || requested === 'true' || requested === '1') {
+        session.autoplay = true;
+      } else if (requested === 'off' || requested === 'false' || requested === '0') {
+        session.autoplay = false;
+      } else {
+        session.autoplay = !session.autoplay;
+      }
+      session.suppressAutoplayOnce = false;
+      // If autoplay was just turned ON while idle, start a random/related song immediately!
+      if (session.autoplay && !session.nowPlaying && session.state === 'idle' && session.queue.length === 0) {
+        void playNextTrack(session);
+      }
+      return {
+        ok: true,
+        message: session.autoplay
+          ? 'Autoplay: **AKTIF** (bot otomatis memutar lagu random/terkait saat antrean habis).'
+          : 'Autoplay: **MATI**.',
+        snapshot: getMusicSnapshot(guildId),
+      };
+    }
+
     case 'volume': {
       const raw = Number(value);
       if (!Number.isFinite(raw)) {
@@ -1530,8 +1998,11 @@ export function controlMusic(
       }
       const clamped = Math.max(1, Math.min(150, Math.round(raw)));
       session.volume = clamped;
-      session.currentResource?.volume?.setVolume(clamped / 100);
-      return { ok: true, message: `Volume diatur ke **${clamped}%**.`, snapshot: getMusicSnapshot(guildId) };
+      return {
+        ok: true,
+        message: `Volume diatur ke **${clamped}%** (berlaku mulai lagu berikutnya).`,
+        snapshot: getMusicSnapshot(guildId),
+      };
     }
 
     case 'remove': {
@@ -1555,6 +2026,7 @@ export function getMusicSnapshot(guildId: string): MusicGuildSnapshot {
       state: 'idle',
       volume: 85,
       loopMode: 'off',
+      autoplay: true,
       nowPlaying: null,
       queue: [],
       lastError: null,
@@ -1568,6 +2040,7 @@ export function getMusicSnapshot(guildId: string): MusicGuildSnapshot {
     state: session.state,
     volume: session.volume,
     loopMode: session.loopMode,
+    autoplay: session.autoplay,
     nowPlaying: session.nowPlaying
       ? {
           id: session.nowPlaying.id,
@@ -1637,6 +2110,7 @@ export function buildNowPlayingEmbed(snapshot: MusicGuildSnapshot): EmbedBuilder
       { name: 'Durasi', value: track.durationFormatted, inline: true },
       { name: 'Volume', value: `${snapshot.volume}%`, inline: true },
       { name: 'Loop', value: loopText, inline: true },
+      { name: 'Autoplay', value: snapshot.autoplay ? 'ON' : 'OFF', inline: true },
       { name: 'Antrean', value: `${snapshot.queue.length} lagu`, inline: true },
       { name: 'Diminta oleh', value: track.requestedBy, inline: true }
     );
@@ -1652,7 +2126,7 @@ export function buildMusicControlRows(snapshot: MusicGuildSnapshot): ActionRowBu
   const loopLabel =
     snapshot.loopMode === 'track' ? 'Loop: Lagu' : snapshot.loopMode === 'queue' ? 'Loop: Queue' : 'Loop: Off';
 
-  const row = new ActionRowBuilder<ButtonBuilder>().addComponents(
+  const row1 = new ActionRowBuilder<ButtonBuilder>().addComponents(
     new ButtonBuilder()
       .setCustomId('music:toggle')
       .setLabel(isPaused ? 'Resume' : 'Pause')
@@ -1674,7 +2148,17 @@ export function buildMusicControlRows(snapshot: MusicGuildSnapshot): ActionRowBu
       .setLabel('Leave')
       .setStyle(ButtonStyle.Danger)
   );
-  return [row];
+  const row2 = new ActionRowBuilder<ButtonBuilder>().addComponents(
+    new ButtonBuilder()
+      .setCustomId('music:autoplay')
+      .setLabel(snapshot.autoplay ? 'Autoplay: ON' : 'Autoplay: OFF')
+      .setStyle(snapshot.autoplay ? ButtonStyle.Success : ButtonStyle.Secondary),
+    new ButtonBuilder()
+      .setCustomId('music:shuffle')
+      .setLabel('Shuffle')
+      .setStyle(ButtonStyle.Secondary)
+  );
+  return [row1, row2];
 }
 
 export function buildQueueEmbed(snapshot: MusicGuildSnapshot): EmbedBuilder {

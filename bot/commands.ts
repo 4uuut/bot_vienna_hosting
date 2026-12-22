@@ -463,5 +463,19 @@ export function buildViennaSlashCommands() {
     new SlashCommandBuilder()
       .setName('shuffle')
       .setDescription('Acak urutan lagu di antrean'),
+
+    new SlashCommandBuilder()
+      .setName('autoplay')
+      .setDescription('Otomatis putar lagu random/terkait saat antrean habis')
+      .addStringOption((opt) =>
+        opt
+          .setName('mode')
+          .setDescription('Pilih on/off (kosongkan untuk toggle)')
+          .setRequired(false)
+          .addChoices(
+            { name: 'Aktif (ON)', value: 'on' },
+            { name: 'Mati (OFF)', value: 'off' }
+          )
+      ),
   ];
 }

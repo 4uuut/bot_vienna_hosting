@@ -22,6 +22,7 @@ import {
   handleSlashCommand,
   handleStringSelect,
   isTicketSellerOrAdmin,
+  parseMusicPrefixCommand,
   publishManualProductCard,
   refreshSavedPanelsOnStartup,
   renderInviterText,
@@ -34,6 +35,7 @@ import { sanitizeBridgeStatus, verifyBridgeSecret } from '../bot/bridge.ts';
 import { DEFAULT_STORE, ensureGuildData, loadStore, saveStore } from '../bot/store.ts';
 import type { PersistedStore } from '../bot/store.ts';
 import {
+  buildFfmpegOpusArgs,
   buildMusicControlRows,
   buildNowPlayingEmbed,
   buildQueueEmbed,
@@ -1777,16 +1779,47 @@ test('music slash commands are registered and idle guild snapshot + controls res
     'volume',
     'loop',
     'shuffle',
+    'autoplay',
   ]) {
     assert.ok(names.includes(cmd), `Missing slash command /${cmd}`);
   }
 
   const snap = getMusicSnapshot('non-existent-guild');
   assert.equal(snap.connected, false);
+  assert.equal(snap.autoplay, true);
   assert.equal(controlMusic('non-existent-guild', 'skip').ok, false);
   assert.ok(buildNowPlayingEmbed(snap).toJSON().title);
   assert.ok(buildQueueEmbed(snap).toJSON().title);
-  assert.equal(buildMusicControlRows(snap).length, 1);
+  const rows = buildMusicControlRows(snap);
+  assert.equal(rows.length, 2);
+  assert.match(JSON.stringify(rows[1].toJSON()), /music:autoplay/);
+  assert.match(JSON.stringify(rows[1].toJSON()), /Autoplay: ON/);
+
+  // Test m!p multi-line command with YouTube Mix / Radio URL (like screenshot)
+  const parsedMulti = parseMusicPrefixCommand(
+    'm!p\nhttps://www.youtube.com/watch?v=f2lD7clyD3E&list=RDf2lD7clyD3E&start_radio=1',
+    '!'
+  );
+  assert.deepEqual(parsedMulti, {
+    prefixUsed: 'm!',
+    trigger: 'p',
+    arg: 'https://www.youtube.com/watch?v=f2lD7clyD3E&list=RDf2lD7clyD3E&start_radio=1',
+  });
+  assert.deepEqual(parseMusicPrefixCommand('!autoplay off', '!'), {
+    prefixUsed: '!',
+    trigger: 'autoplay',
+    arg: 'off',
+  });
+  assert.equal(parseMusicPrefixCommand('m!halo', '!'), null);
+
+  const detectedRadio = detectMusicQueryKind(
+    'https://www.youtube.com/watch?v=f2lD7clyD3E&list=RDf2lD7clyD3E&start_radio=1'
+  );
+  assert.equal(detectedRadio.kind, 'youtube_playlist');
+  if (detectedRadio.kind === 'youtube_playlist') {
+    assert.equal(detectedRadio.isRadio, true);
+    assert.equal(detectedRadio.seedVideoId, 'f2lD7clyD3E');
+  }
 });
 
 test('seller helpers sanitize names, resolve guild members, and authorize ticket actions', async () => {
@@ -2016,6 +2049,39 @@ test('product Buy button and dropdown assign seller, lock adminRoleId send permi
   assert.equal(editedOverwrites[1].perms.SendMessages, false);
   assert.match(String(selectReply?.content), new RegExp(`<@${sellerId}>`));
   assert.equal(ctx.getStore().guilds[guild.id].activeTickets.find((t) => t.code === 'SEL999')?.sellerUserId, sellerId);
+});
+
+test('buildFfmpegOpusArgs uses native libopus Ogg, HLS-safe flags, and strict protocol whitelist', () => {
+  const hlsArgs = buildFfmpegOpusArgs(
+    { kind: 'url', url: 'https://playback.media-streaming.soundcloud.cloud/abc/playlist.m3u8?exp=1' },
+    85
+  );
+  assert.ok(hlsArgs.includes('libopus'));
+  assert.ok(hlsArgs.includes('ogg'));
+  assert.ok(hlsArgs.includes('-rw_timeout'));
+  assert.ok(hlsArgs.includes('-http_seekable'));
+  assert.ok(!hlsArgs.includes('-reconnect_streamed'));
+  const hlsWhitelistIdx = hlsArgs.indexOf('-protocol_whitelist');
+  assert.ok(hlsWhitelistIdx >= 0);
+  assert.equal(hlsArgs[hlsWhitelistIdx + 1], 'https,tls,tcp,crypto,http,httpproxy');
+  assert.ok(!hlsArgs[hlsWhitelistIdx + 1].includes('file'));
+
+  const directArgs = buildFfmpegOpusArgs({ kind: 'url', url: 'https://cdn.example.com/audio/track.mp3' }, 85);
+  assert.ok(directArgs.includes('-reconnect'));
+  assert.ok(directArgs.includes('-reconnect_streamed'));
+  assert.ok(directArgs.includes('libopus'));
+  assert.ok(directArgs.includes('ogg'));
+  assert.ok(directArgs.includes('volume=0.85'));
+  const directWhitelistIdx = directArgs.indexOf('-protocol_whitelist');
+  assert.ok(directWhitelistIdx >= 0);
+  assert.equal(directArgs[directWhitelistIdx + 1], 'https,tls,tcp,crypto,http,httpproxy');
+  assert.ok(!directArgs[directWhitelistIdx + 1].includes('file'));
+
+  const pipeArgs = buildFfmpegOpusArgs({ kind: 'pipe' }, 120);
+  assert.ok(pipeArgs.includes('pipe:0'));
+  assert.ok(pipeArgs.includes('libopus'));
+  assert.ok(pipeArgs.includes('ogg'));
+  assert.ok(pipeArgs.includes('volume=1.20'));
 });
 
 

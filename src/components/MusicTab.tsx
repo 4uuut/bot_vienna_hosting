@@ -6,6 +6,7 @@ import {
   Music2,
   Pause,
   Play,
+  Radio,
   Repeat,
   Shuffle,
   SkipForward,
@@ -163,7 +164,7 @@ export function MusicTab({ status, prefix }: MusicTabProps) {
   }
 
   async function sendControl(
-    action: 'toggle' | 'skip' | 'stop' | 'shuffle' | 'loop' | 'volume' | 'remove',
+    action: 'toggle' | 'skip' | 'stop' | 'shuffle' | 'loop' | 'autoplay' | 'volume' | 'remove',
     extra?: { value?: number | string; index?: number }
   ) {
     setBusy(true);
@@ -275,6 +276,20 @@ export function MusicTab({ status, prefix }: MusicTabProps) {
             <LogOut className="h-4 w-4" />
             Leave
           </button>
+
+          <button
+            type="button"
+            disabled={busy || !music?.connected}
+            onClick={() => void sendControl('autoplay')}
+            className={`inline-flex items-center justify-center gap-2 rounded-lg border px-4 py-2.5 text-sm font-semibold disabled:opacity-50 ${
+              music?.autoplay
+                ? 'border-emerald-500/40 bg-emerald-500/15 text-emerald-300 hover:bg-emerald-500/25'
+                : 'border-slate-700 bg-slate-800 text-slate-300 hover:bg-slate-700'
+            }`}
+          >
+            <Radio className="h-4 w-4" />
+            Autoplay: {music?.autoplay ? 'ON' : 'OFF'}
+          </button>
         </div>
 
         <form onSubmit={(e) => void handlePlay(e)} className="mt-4 flex flex-col gap-3 sm:flex-row">
@@ -309,11 +324,10 @@ export function MusicTab({ status, prefix }: MusicTabProps) {
           Perintah cepat di Discord: <code className="font-mono text-indigo-300">/join</code>,{' '}
           <code className="font-mono text-indigo-300">/play</code>,{' '}
           <code className="font-mono text-indigo-300">/skip</code>,{' '}
-          <code className="font-mono text-indigo-300">/pause</code>,{' '}
-          <code className="font-mono text-indigo-300">/resume</code>,{' '}
-          <code className="font-mono text-indigo-300">/stop</code>,{' '}
+          <code className="font-mono text-indigo-300">/autoplay</code>,{' '}
           <code className="font-mono text-indigo-300">/queue</code>,{' '}
-          <code className="font-mono text-indigo-300">/leave</code> — juga bisa pakai prefix{' '}
+          <code className="font-mono text-indigo-300">/leave</code> — juga bisa pakai{' '}
+          <code className="font-mono text-indigo-300">m!p &lt;link YouTube/Mix&gt;</code> (boleh baris baru) atau{' '}
           <code className="font-mono text-indigo-300">{prefix}play</code>.
         </p>
       </section>
@@ -391,6 +405,18 @@ export function MusicTab({ status, prefix }: MusicTabProps) {
                   }`}
                 >
                   <Repeat className="h-3.5 w-3.5" /> {loopLabel}
+                </button>
+                <button
+                  type="button"
+                  disabled={busy}
+                  onClick={() => void sendControl('autoplay')}
+                  className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-2 text-xs font-medium disabled:opacity-50 ${
+                    music.autoplay
+                      ? 'border border-emerald-500/30 bg-emerald-600/20 text-emerald-300'
+                      : 'bg-slate-800 text-slate-200 hover:bg-slate-700'
+                  }`}
+                >
+                  <Radio className="h-3.5 w-3.5" /> Autoplay: {music.autoplay ? 'ON' : 'OFF'}
                 </button>
                 <button
                   type="button"
