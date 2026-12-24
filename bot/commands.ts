@@ -11,7 +11,7 @@ export function buildViennaSlashCommands() {
       .setDescription('Cek latensi gateway dan uptime 24/7 bot'),
     new SlashCommandBuilder()
       .setName('help')
-      .setDescription('Lihat daftar lengkap perintah Vienna Bot'),
+      .setDescription('Lihat daftar lengkap perintah Guard Sistem Linux Store'),
     new SlashCommandBuilder()
       .setName('serverinfo')
       .setDescription('Tampilkan statistik ringkas server Discord ini'),
@@ -43,7 +43,7 @@ export function buildViennaSlashCommands() {
 
     new SlashCommandBuilder()
       .setName('set')
-      .setDescription('Konfigurasi panel dan channel utama Vienna Bot')
+      .setDescription('Konfigurasi panel dan channel utama Guard Sistem Linux Store')
       .addSubcommand((sub) =>
         sub
           .setName('welcome')

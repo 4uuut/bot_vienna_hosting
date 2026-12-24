@@ -743,7 +743,7 @@ async function approveInvoicePayment(params: {
           )
           .addActionRowComponents(closeRow)
           .addTextDisplayComponents(
-            new TextDisplayBuilder().setContent('-# Vienna Store • Transaction Verified')
+            new TextDisplayBuilder().setContent('-# Guard Sistem Linux Store • Transaction Verified')
           );
         await invMsg.edit({
           components: [paidCard],
@@ -812,7 +812,7 @@ export function buildManualProductCardPayload(params: {
   const resolvedName = resolveCustomEmojiShortcodes(product.name, client, guild).text;
   const resolvedDesc = resolveCustomEmojiShortcodes(product.description, client, guild).text;
   const resolvedFooter = resolveCustomEmojiShortcodes(
-    product.footer || 'Powered by Vienna • Support Server',
+    product.footer || 'Powered by Guard Sistem Linux Store • Support Server',
     client,
     guild
   ).text;
@@ -1135,8 +1135,8 @@ export async function buildQrisCardMessagePayload(params: {
   card.addTextDisplayComponents(
     new TextDisplayBuilder().setContent(
       qrisConfig.source === 'seller' || qrisConfig.source === 'seller_missing'
-        ? '-# Vienna Store • QRIS Penanggung Jawab Produk'
-        : '-# Vienna Store • Secure QRIS Payment'
+        ? '-# Guard Sistem Linux Store • QRIS Penanggung Jawab Produk'
+        : '-# Guard Sistem Linux Store • Secure QRIS Payment'
     )
   );
 
@@ -1278,7 +1278,7 @@ export function buildVerifyContainer({
       .setThumbnailAccessory(
         new ThumbnailBuilder()
           .setURL(avatarUrl)
-          .setDescription(isSuccess ? `Foto profil ${memberUsername ?? 'member'}` : 'Ikon server Vienna')
+          .setDescription(isSuccess ? `Foto profil ${memberUsername ?? 'member'}` : 'Ikon server Guard Sistem Linux Store')
       )
   );
 
@@ -1286,7 +1286,7 @@ export function buildVerifyContainer({
     card.addMediaGalleryComponents(
       new MediaGalleryBuilder().addItems({
         media: { url: bannerUrl },
-        description: 'Banner verifikasi Vienna',
+        description: 'Banner verifikasi Guard Sistem Linux Store',
       })
     );
   }
@@ -1374,7 +1374,7 @@ async function buildTicketPanelPayload(client: Client, guild: Guild, guildData: 
       ? resDesc.text.replace(/(?:<a?:[a-zA-Z0-9_]{2,32}:>|(?<!<a?:):[a-zA-Z0-9_]{2,32}:(?!\d+>))/g, '').trim()
       : resDesc.text;
 
-  const footerText = guildData.ticket.panelFooter || '© Vienna — We Appreciate Your Support!';
+  const footerText = guildData.ticket.panelFooter || '© Guard Sistem Linux Store — We Appreciate Your Support!';
   // Avoid duplicate footer if description already ends with "-# © Vienna..."
   if (cleanDesc.includes(`-# ${footerText}`)) {
     cleanDesc = cleanDesc.replace(`-# ${footerText}`, '').trim();
@@ -1402,7 +1402,7 @@ async function buildTicketPanelPayload(client: Client, guild: Guild, guildData: 
     title: cleanTitle,
     description: cleanDesc,
     imageUrl: imageAttachmentUrl,
-    imageDescription: 'Banner panel ticket Vienna',
+    imageDescription: 'Banner panel ticket Guard Sistem Linux Store',
     imageFirst: true,
     footer: footerText,
     actionRows: [row],
@@ -2000,7 +2000,7 @@ async function enforceAutoModOnMessage(
     targetId: message.author.id,
     targetTag: message.author.tag,
     moderatorId: client.user?.id ?? 'automod',
-    moderatorTag: client.user?.tag ?? 'Vienna AutoMod',
+    moderatorTag: client.user?.tag ?? 'Guard Sistem Linux Store AutoMod',
     reason: reasonSummary,
   });
   ctx.pushLog('mod', `AutoMod: ${ruleReason}`, `${message.author.tag} (${punishmentApplied})`);
@@ -2502,7 +2502,7 @@ export async function handleSlashCommand(
   if (interaction.commandName === 'help') {
     const embed = new EmbedBuilder()
       .setColor(0x0ea5e9)
-      .setTitle('Panduan Perintah Vienna Bot')
+      .setTitle('Panduan Perintah Guard Sistem Linux Store')
       .addFields(
         { name: 'Utilitas', value: '`/ping`, `/help`, `/serverinfo`, `/userinfo`, `/poll`, `/say`' },
         { name: 'Panel & Setup', value: '`/set welcome`, `/set ticket`, `/set verify`, `/set order`, `/panel verif`, `/reset verif`, `/inviter`' },
@@ -4298,7 +4298,7 @@ export async function handleButton(
         imageUrl: resolvedMediaUrl,
         imageDescription: 'Banner pricelist',
         imageFirst: true,
-        footer: 'Powered by Vienna • Support Server',
+        footer: 'Powered by Guard Sistem Linux Store • Support Server',
         actionRows: [row],
       });
       await ch.send({
@@ -4446,7 +4446,7 @@ export async function handleModalSubmit(
 
     const prevNickname = member.nickname ?? null;
     try {
-      await member.setNickname(nickname, 'Verifikasi member Vienna Bot');
+      await member.setNickname(nickname, 'Verifikasi member Guard Sistem Linux Store');
     } catch {
       await interaction.reply({
         content: 'Gagal mengubah nickname. Pastikan role bot lebih tinggi dan memiliki izin Manage Nicknames.',
@@ -4456,7 +4456,7 @@ export async function handleModalSubmit(
     }
 
     try {
-      await member.roles.add(gData.verify.verifyRoleId, 'Verifikasi member Vienna Bot');
+      await member.roles.add(gData.verify.verifyRoleId, 'Verifikasi member Guard Sistem Linux Store');
     } catch {
       await member.setNickname(prevNickname, 'Rollback nickname verifikasi').catch(() => undefined);
       await interaction.reply({
@@ -4799,7 +4799,7 @@ export async function handleModalSubmit(
       resolvedImageUrl: imgRes.imageUrl,
       sourceUrl: imgRes.sourceUrl,
       accentColor: '#4F46E5',
-      footer: 'Powered by Vienna • Support Server',
+      footer: 'Powered by Guard Sistem Linux Store • Support Server',
       expiresAt: Date.now() + 10 * 60_000,
     });
 
@@ -4814,7 +4814,7 @@ export async function handleModalSubmit(
       imageUrl: imgRes.imageUrl,
       imageDescription: 'Banner pricelist',
       imageFirst: true,
-      footer: 'Powered by Vienna • Support Server',
+      footer: 'Powered by Guard Sistem Linux Store • Support Server',
       actionRows: [btnRow],
     });
 

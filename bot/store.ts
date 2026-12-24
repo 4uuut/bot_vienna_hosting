@@ -87,7 +87,7 @@ export function createDefaultGuildData(guildId: string): GuildViennaData {
       panelTitle: '୨୧ 𝐓𝐢𝐜𝐤𝐞𝐭 𝐂𝐞𝐧𝐭𝐞𝐫',
       panelDescription:
         '**Choose a button below:**\n * <:purn:>  Buy — Purchase products or services.\n * <:warn:>  Report — Submit a report or complaint.\n * <:asking:>  Ask — Ask questions or get help.',
-      panelFooter: '© Vienna — We Appreciate Your Support!',
+      panelFooter: '© Guard Sistem Linux Store — We Appreciate Your Support!',
       purchaseCategoryId: '1563152614785417366',
       reportCategoryId: '1563152810776858664',
       questionCategoryId: '1563152707575873632',
@@ -149,7 +149,7 @@ export const DEFAULT_STORE: PersistedStore = {
       id: 'cmd-halo',
       trigger: 'halo',
       description: 'Menyapa member yang memanggil bot',
-      response: 'Halo! Vienna Bot online 24 jam dan siap melayani di server ini.',
+      response: 'Halo! Guard Sistem Linux Store online 24 jam dan siap melayani di server ini.',
       isEmbed: true,
       embedColor: '#4F46E5',
       enabled: true,
@@ -236,7 +236,9 @@ export function loadStore(): PersistedStore {
         ...(parsed.bridgeConfig ?? {}),
       },
     };
-    ensureGuildData(loaded, DEFAULT_GUILD_ID);
+    if (Object.keys(loaded.guilds).length === 0) {
+      ensureGuildData(loaded, DEFAULT_GUILD_ID);
+    }
     return loaded;
   } catch (err) {
     if (err instanceof Error && err.message.includes('tidak valid')) {

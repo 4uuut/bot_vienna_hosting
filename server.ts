@@ -223,25 +223,32 @@ async function registerSlashCommandsForGuild(token: string, appId: string, guild
   const definitions = buildViennaSlashCommands().map((cmd) => cmd.toJSON());
   const rest = new REST({ version: '10' }).setToken(token);
   await rest.put(Routes.applicationGuildCommands(appId, guildId), { body: definitions });
-  pushLog('system', 'Guild slash command tersinkron', `${definitions.length} perintah Vienna aktif di server ${guildId}`);
+  pushLog('system', 'Guild slash command tersinkron', `${definitions.length} perintah Guard Sistem Linux Store aktif di server ${guildId}`);
 }
 
-async function registerSlashCommands(token: string, clientId: string): Promise<void> {
+async function registerSlashCommands(token: string, clientId: string, guildIds: string[] = []): Promise<void> {
   const definitions = buildViennaSlashCommands().map((cmd) => cmd.toJSON());
   const rest = new REST({ version: '10' }).setToken(token);
-  const guildId = (process.env.DISCORD_GUILD_ID ?? '').trim() || DEFAULT_GUILD_ID;
   const appId =
+    clientId ||
     (process.env.DISCORD_APPLICATION_ID ?? '').trim() ||
-    store.guilds[guildId]?.applicationId ||
-    DEFAULT_APPLICATION_ID ||
-    clientId;
+    DEFAULT_APPLICATION_ID;
 
-  if (guildId) {
-    await rest.put(Routes.applicationGuildCommands(appId, guildId), { body: definitions });
-    pushLog('system', 'Guild slash command tersinkron', `${definitions.length} perintah Vienna aktif di server ${guildId}`);
+  const uniqueGuildIds = [...new Set(guildIds.filter((id) => isValidSnowflakeId(id)))];
+  if (uniqueGuildIds.length > 0) {
+    for (const gid of uniqueGuildIds) {
+      await rest.put(Routes.applicationGuildCommands(appId, gid), { body: definitions });
+      pushLog('system', 'Guild slash command tersinkron', `${definitions.length} perintah Guard Sistem Linux Store aktif di server ${gid}`);
+    }
   } else {
-    await rest.put(Routes.applicationCommands(appId), { body: definitions });
-    pushLog('system', 'Global slash command tersinkron', `${definitions.length} perintah Vienna siap dipakai`);
+    const fallbackGuildId = (process.env.DISCORD_GUILD_ID ?? '').trim() || DEFAULT_GUILD_ID;
+    if (fallbackGuildId) {
+      await rest.put(Routes.applicationGuildCommands(appId, fallbackGuildId), { body: definitions });
+      pushLog('system', 'Guild slash command tersinkron', `${definitions.length} perintah Guard Sistem Linux Store aktif di server ${fallbackGuildId}`);
+    } else {
+      await rest.put(Routes.applicationCommands(appId), { body: definitions });
+      pushLog('system', 'Global slash command tersinkron', `${definitions.length} perintah Guard Sistem Linux Store siap dipakai`);
+    }
   }
   slashCommandsRegistered = definitions.length;
 }
@@ -330,12 +337,18 @@ async function startDiscordBotInternal(useBasicIntentsOnly: boolean): Promise<vo
     applyBotPresence();
     pushLog(
       'system',
-      `Vienna Bot terhubung sebagai ${readyClient.user.tag}`,
+      `Guard Sistem Linux Store terhubung sebagai ${readyClient.user.tag}`,
       `Aktif di ${readyClient.guilds.cache.size} server`
     );
 
     try {
-      await registerSlashCommands(token, readyClient.user.id);
+      const connectedGuildIds = [...readyClient.guilds.cache.keys()];
+      for (const gid of connectedGuildIds) {
+        const gData = ensureGuildData(store, gid);
+        gData.applicationId = readyClient.user.id;
+      }
+      saveStore(store);
+      await registerSlashCommands(token, readyClient.user.id, connectedGuildIds);
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Gagal sinkronisasi slash command';
       pushLog('error', 'Sinkronisasi slash command tertunda', msg);
@@ -416,14 +429,15 @@ async function startDiscordBotInternal(useBasicIntentsOnly: boolean): Promise<vo
   nextClient.on(Events.GuildCreate, (guild) => {
     if (client !== nextClient) return;
     void (async () => {
+      const gData = ensureGuildData(store, guild.id);
+      if (nextClient.user?.id) gData.applicationId = nextClient.user.id;
       await performGuildStructureScan(guild, 'guild_join');
       const tokenVal = getTokenFromEnv();
       const appId =
-        (process.env.DISCORD_APPLICATION_ID ?? '').trim() ||
-        DEFAULT_APPLICATION_ID ||
         nextClient.user?.id ||
-        '';
-      if (tokenVal && appId && guild.id !== DEFAULT_GUILD_ID) {
+        (process.env.DISCORD_APPLICATION_ID ?? '').trim() ||
+        DEFAULT_APPLICATION_ID;
+      if (tokenVal && appId) {
         await registerSlashCommandsForGuild(tokenVal, appId, guild.id).catch((err) => {
           const msg = err instanceof Error ? err.message : 'Gagal sinkron perintah di server baru';
           pushLog('error', `Sinkron perintah gagal (${guild.name})`, msg);
@@ -834,6 +848,34 @@ app.post('/api/bot/guilds/:guildId/scan', async (req: Request, res: Response) =>
   }
 });
 
+app.delete('/api/bot/guilds/:guildId', (req: Request, res: Response) => {
+  const guildId = String(req.params.guildId ?? '').trim();
+  if (!isValidSnowflakeId(guildId)) {
+    res.status(400).json({ error: 'Guild ID tidak valid.' });
+    return;
+  }
+  const isLive = Boolean(client?.isReady() && client.guilds.cache.has(guildId));
+  if (isLive) {
+    res.status(400).json({ error: 'Server ini masih terhubung aktif. Keluarkan bot dari server Discord terlebih dahulu sebelum menghapus arsipnya.' });
+    return;
+  }
+  const hadGuild = Object.prototype.hasOwnProperty.call(store.guilds, guildId);
+  const hadSnapshot = Boolean(
+    store.structureSnapshots && Object.prototype.hasOwnProperty.call(store.structureSnapshots, guildId)
+  );
+  if (!hadGuild && !hadSnapshot) {
+    res.status(404).json({ error: 'Data server tidak ditemukan.' });
+    return;
+  }
+  const removedName = store.structureSnapshots?.[guildId]?.guildName ?? guildId;
+  if (hadGuild) delete store.guilds[guildId];
+  if (hadSnapshot && store.structureSnapshots) delete store.structureSnapshots[guildId];
+  saveStore(store);
+  pushLog('system', `Arsip server dihapus: ${removedName}`, `ID ${guildId}`);
+  triggerAutoPushIfEnabled();
+  res.json({ ok: true, removedGuildId: guildId });
+});
+
 app.get('/api/bot/guilds/:guildId/structure/export', (req: Request, res: Response) => {
   const guildId = String(req.params.guildId ?? '').trim();
   if (!isValidSnowflakeId(guildId)) {
@@ -1055,7 +1097,7 @@ app.put('/api/bot/vienna-config', async (req: Request, res: Response) => {
   }
 
   saveStore(store);
-  pushLog('system', 'Konfigurasi Vienna diperbarui', `Server ${guildId}`);
+  pushLog('system', 'Konfigurasi Guard Sistem Linux Store diperbarui', `Server ${guildId}`);
   triggerAutoPushIfEnabled();
   res.json({ guildData: gData });
 });
@@ -1130,7 +1172,7 @@ app.post('/api/bot/products', async (req: Request, res: Response) => {
   const footer =
     typeof body.footer === 'string' && body.footer.trim()
       ? body.footer.trim().slice(0, 120)
-      : 'Powered by Vienna • Support Server';
+      : 'Powered by Guard Sistem Linux Store • Support Server';
 
   const rawSellerUserId =
     typeof body.sellerUserId === 'string' && body.sellerUserId.trim()
@@ -1747,7 +1789,7 @@ app.post('/api/bot/test-command', (req: Request, res: Response) => {
       res.json({
         matched: true,
         source: 'builtin',
-        reply: `Vienna Slash Commands aktif · Custom: ${active || 'tidak ada'}`,
+        reply: `Guard Sistem Linux Store Slash Commands aktif · Custom: ${active || 'tidak ada'}`,
         isEmbed: false,
       });
       return;

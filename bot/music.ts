@@ -1778,7 +1778,7 @@ export async function playVoiceTestTone(
   session.nowPlaying = {
     id: 'test-tone',
     title: 'Tes Nada Audio (523 Hz)',
-    artist: 'Vienna Bot Diagnostic',
+    artist: 'Guard Sistem Linux Store Diagnostic',
     url: 'https://discord.com',
     source: 'direct',
     durationSec: 3,
@@ -2266,7 +2266,7 @@ export function buildNowPlayingEmbed(snapshot: MusicGuildSnapshot): EmbedBuilder
   if (!track) {
     return new EmbedBuilder()
       .setColor(0x6366f1)
-      .setTitle('Pemutar Musik Vienna Bot')
+      .setTitle('Pemutar Musik Guard Sistem Linux Store')
       .setDescription(
         snapshot.connected
           ? `Terhubung di <#${snapshot.voiceChannelId}>. Gunakan \`/play <link/judul>\` untuk mulai memutar lagu.`

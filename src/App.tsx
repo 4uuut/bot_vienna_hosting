@@ -95,7 +95,7 @@ export default function App() {
             }}
             className="shrink-0 whitespace-nowrap text-lg font-bold tracking-tight text-slate-100"
           >
-            Vienna Bot
+            Guard Sistem Linux Store
           </a>
 
           <nav

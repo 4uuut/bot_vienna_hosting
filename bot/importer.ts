@@ -568,7 +568,7 @@ export function applyDeclarativeUpdate(
         const rawImg = typeof p.imageUrl === 'string' ? p.imageUrl.trim() : '';
         const safeImg = !rawImg || isLocalUploadedAssetPath(rawImg) || isSafeHttpsUrl(rawImg) ? rawImg : '';
         const safeCh = typeof p.channelId === 'string' && isSnowflake(p.channelId) ? p.channelId.trim() : '';
-        const footer = typeof p.footer === 'string' && p.footer.trim() ? p.footer.trim().slice(0, 120) : 'Powered by Vienna • Support Server';
+        const footer = typeof p.footer === 'string' && p.footer.trim() ? p.footer.trim().slice(0, 120) : 'Powered by Guard Sistem Linux Store • Support Server';
         const existingIdx = gData.products.findIndex((item) => item.code.toUpperCase() === code || (p.id && item.id === p.id));
         const now = Date.now();
         if (existingIdx >= 0) {
@@ -797,7 +797,7 @@ export function applyDeclarativeUpdate(
               targetId,
               targetTag: targetId ? `<@${targetId}>` : 'Unknown',
               moderatorId,
-              moderatorTag: moderatorId ? `<@${moderatorId}>` : 'Vienna',
+              moderatorTag: moderatorId ? `<@${moderatorId}>` : 'Guard Sistem Linux Store',
               reason: typeof c.reason === 'string' ? c.reason.trim().slice(0, 500) : '-',
               timestamp,
             });

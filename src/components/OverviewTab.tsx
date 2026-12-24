@@ -1,6 +1,6 @@
 import { useState } from 'react';
 import type { FormEvent } from 'react';
-import { Check, ChevronDown, ChevronRight, Copy, Download, ExternalLink, Folder, Hash, Play, RefreshCw, ShieldAlert, Terminal, Volume2 } from 'lucide-react';
+import { Check, ChevronDown, ChevronRight, Copy, Download, ExternalLink, Folder, Hash, Play, RefreshCw, ShieldAlert, Terminal, Trash2, Volume2 } from 'lucide-react';
 import type { ActivityLogEntry, BotSettings, BotStatusSnapshot, GuildStructureSnapshot } from '../types';
 
 interface OverviewTabProps {
@@ -70,6 +70,7 @@ export function OverviewTab({
   } | null>(null);
   const [expandedGuildId, setExpandedGuildId] = useState<string | null>(null);
   const [scanningGuildId, setScanningGuildId] = useState<string | null>(null);
+  const [deletingGuildId, setDeletingGuildId] = useState<string | null>(null);
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const [scanMessage, setScanMessage] = useState<string | null>(null);
 
@@ -125,6 +126,26 @@ export function OverviewTab({
       setScanMessage('Gagal menghubungi server untuk memindai.');
     } finally {
       setScanningGuildId(null);
+    }
+  }
+
+  async function handleDeleteArchivedGuild(guildId: string, guildName: string) {
+    setDeletingGuildId(guildId);
+    setScanMessage(null);
+    try {
+      const res = await fetch(`/api/bot/guilds/${guildId}`, { method: 'DELETE' });
+      const data = await res.json();
+      if (!res.ok) {
+        setScanMessage(data.error ?? 'Gagal menghapus arsip server.');
+      } else {
+        setScanMessage(`Arsip server ${guildName} berhasil dihapus.`);
+        if (expandedGuildId === guildId) setExpandedGuildId(null);
+        await onRefresh();
+      }
+    } catch {
+      setScanMessage('Gagal menghubungi server untuk menghapus arsip.');
+    } finally {
+      setDeletingGuildId(null);
     }
   }
 
@@ -248,7 +269,7 @@ export function OverviewTab({
         <section className="rounded-xl border border-slate-800 bg-slate-900/60 p-6 lg:col-span-7">
           <div>
             <h2 className="text-base font-semibold text-slate-100">
-              Slash Commands Vienna Bot
+              Slash Commands Guard Sistem Linux Store
             </h2>
             <p className="mt-1 text-sm text-slate-400">
               Otomatis didaftarkan ke Discord begitu bot berhasil terhubung.
@@ -441,6 +462,17 @@ export function OverviewTab({
                         <Download className="h-3.5 w-3.5" />
                         Unduh JSON
                       </a>
+                      {!isLive && (
+                        <button
+                          type="button"
+                          disabled={deletingGuildId === snap.guildId}
+                          onClick={() => void handleDeleteArchivedGuild(snap.guildId, snap.guildName)}
+                          className="inline-flex items-center gap-1.5 rounded-lg border border-rose-500/30 bg-rose-500/10 px-3 py-1.5 text-xs font-medium text-rose-300 transition-colors hover:bg-rose-500/20 disabled:opacity-50"
+                        >
+                          <Trash2 className="h-3.5 w-3.5" />
+                          {deletingGuildId === snap.guildId ? 'Menghapus...' : 'Hapus'}
+                        </button>
+                      )}
                     </div>
                   </div>
 

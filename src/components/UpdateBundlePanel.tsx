@@ -24,9 +24,9 @@ const PRESET_SCRIPTS: Array<{
 }> = [
   {
     id: 'vienna-asli',
-    label: 'Template Script Vienna (Asli)',
+    label: 'Template Script Guard Sistem Linux Store',
     fileName: 'vienna-script-asli.txt',
-    content: `# Preset Resmi Script Vienna Bot (Welcome, Ticket Center, Payment Log & AutoMod)
+    content: `# Preset Resmi Script Guard Sistem Linux Store (Welcome, Ticket Center, Payment Log & AutoMod)
 set: storeName = Aurevien Store
 set: prefix = !
 set: activity = Watching | Aurevien Store 24/7
@@ -40,7 +40,7 @@ set: inviterTemplate = ୨୧ · ❀ **Welcome to {server}** ❀ · ୨୧\\n⌘
 # 3. Ticket Center Panel (Components V2)
 set: ticketTitle = ୨୧ 𝐓𝐢𝐜𝐤𝐞𝐭 𝐂𝐞𝐧𝐭𝐞𝐫
 set: ticketDescription = **Choose a button below:**\\n * <:purn:>  Buy — Purchase products or services.\\n * <:warn:>  Report — Submit a report or complaint.\\n * <:asking:>  Ask — Ask questions or get help.
-set: ticketFooter = © Vienna — We Appreciate Your Support!
+set: ticketFooter = © Guard Sistem Linux Store — We Appreciate Your Support!
 
 # 4. Purchase / Payment Log (/acc payment)
 set: paymentLogTitle = {store} — {ticket}
@@ -54,7 +54,7 @@ set: autoMod = antiSpam:timeout, antiLink:warn, mentionSpam:timeout, inviteFilte
     id: 'aurevien-full',
     label: 'Paket Lengkap Aurevien Store',
     fileName: 'aurevien-store-preset.txt',
-    content: `# Paket Konfigurasi Lengkap Vienna Bot — Aurevien Store
+    content: `# Paket Konfigurasi Lengkap Guard Sistem Linux Store — Aurevien Store
 set: storeName = Aurevien Store
 set: prefix = !
 set: activity = Watching | Aurevien Store 24/7
@@ -334,7 +334,7 @@ set: paymentLogTitle = {store} — {ticket}
 set: paymentLogBody = **User**\\n└ » {user}\\n\\n**Item**\\n└ » {product}\\n\\n**Total**\\n└ » {amount}
 set: paymentLogFooter = Pierre Store • Purchase Log • ✅ VERIFIED
 set: ticketTitle = ୨୧ 𝐓𝐢𝐜𝐤𝐞𝐭 𝐂𝐞𝐧𝐭𝐞𝐫
-set: ticketFooter = © Vienna — We Appreciate Your Support!`}
+set: ticketFooter = © Guard Sistem Linux Store — We Appreciate Your Support!`}
             </pre>
           </div>
 

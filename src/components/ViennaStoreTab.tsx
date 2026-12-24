@@ -46,7 +46,7 @@ export function ViennaStoreTab({ status, guildData, onRefresh }: ViennaStoreTabP
     sellerName: '',
     sellerQrisUrl: '',
     imageUrl: '',
-    footer: 'Powered by Vienna • Support Server',
+    footer: 'Powered by Guard Sistem Linux Store • Support Server',
     description: '',
   });
   const [productBusy, setProductBusy] = useState(false);
@@ -289,7 +289,7 @@ export function ViennaStoreTab({ status, guildData, onRefresh }: ViennaStoreTabP
       sellerName: '',
       sellerQrisUrl: '',
       imageUrl: '',
-      footer: 'Powered by Vienna • Support Server',
+      footer: 'Powered by Guard Sistem Linux Store • Support Server',
       description: '',
     });
   }
@@ -305,7 +305,7 @@ export function ViennaStoreTab({ status, guildData, onRefresh }: ViennaStoreTabP
       sellerName: p.sellerName ?? '',
       sellerQrisUrl: p.sellerQrisUrl ?? '',
       imageUrl: p.imageUrl ?? '',
-      footer: p.footer || 'Powered by Vienna • Support Server',
+      footer: p.footer || 'Powered by Guard Sistem Linux Store • Support Server',
       description: p.description,
     });
   }
@@ -737,7 +737,7 @@ export function ViennaStoreTab({ status, guildData, onRefresh }: ViennaStoreTabP
                   type="text"
                   value={productForm.footer}
                   onChange={(e) => setProductForm({ ...productForm, footer: e.target.value })}
-                  placeholder="Powered by Vienna • Support Server"
+                  placeholder="Powered by Guard Sistem Linux Store • Support Server"
                   className="mt-1.5 w-full rounded-lg border border-slate-800 bg-slate-950 px-3 py-2 text-sm text-slate-100 placeholder:text-slate-600 focus:border-indigo-500 focus:outline-none"
                 />
               </div>
@@ -834,7 +834,7 @@ export function ViennaStoreTab({ status, guildData, onRefresh }: ViennaStoreTabP
                 </span>
               </div>
               <div className="mt-3 border-t border-slate-700/70 pt-2 text-[11px] text-slate-400">
-                {productForm.footer.trim() || 'Powered by Vienna • Support Server'}
+                {productForm.footer.trim() || 'Powered by Guard Sistem Linux Store • Support Server'}
               </div>
             </div>
           </div>
