@@ -256,6 +256,7 @@ export interface GuildViennaData {
   warnings: Record<string, Array<{ id: string; moderatorId: string; reason: string; timestamp: number }>>;
   modCases: ModCase[];
   autoMod: AutoModConfig;
+  music247?: Music247Config;
 }
 
 export interface ActivityLogEntry {
@@ -330,8 +331,32 @@ export interface MusicTrackSummary {
   requestedBy: string;
 }
 
+export interface Music247Config {
+  enabled: boolean;
+  voiceChannelId: string;
+  textChannelId: string | null;
+}
+
+export interface ActiveMusicGuildSummary {
+  guildId: string;
+  guildName: string;
+  voiceChannelId: string;
+  voiceChannelName: string;
+  state: 'idle' | 'playing' | 'paused' | 'buffering';
+  nowPlayingTitle: string | null;
+}
+
+export interface AvailableMusicGuildSummary {
+  id: string;
+  name: string;
+  voiceConnected: boolean;
+  voiceChannelId: string | null;
+  voiceChannelName: string | null;
+}
+
 export interface MusicGuildSnapshot {
   guildId: string;
+  guildName?: string | null;
   connected: boolean;
   voiceChannelId: string | null;
   voiceChannelName: string | null;
@@ -339,9 +364,13 @@ export interface MusicGuildSnapshot {
   volume: number;
   loopMode: MusicLoopMode;
   autoplay: boolean;
+  mode247: boolean;
+  invitedByUserId?: string | null;
   nowPlaying: MusicTrackSummary | null;
   queue: MusicTrackSummary[];
   lastError: string | null;
+  activeGuilds?: ActiveMusicGuildSummary[];
+  availableGuilds?: AvailableMusicGuildSummary[];
 }
 
 export interface DashboardPayload {

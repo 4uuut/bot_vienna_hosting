@@ -488,5 +488,19 @@ export function buildViennaSlashCommands() {
             { name: 'Mati (OFF)', value: 'off' }
           )
       ),
+
+    new SlashCommandBuilder()
+      .setName('247')
+      .setDescription('Aktifkan/matikan mode musik 24 jam nonstop (bot tetap di voice walau pengundang keluar)')
+      .addStringOption((opt) =>
+        opt
+          .setName('mode')
+          .setDescription('Pilih on/off (kosongkan untuk toggle)')
+          .setRequired(false)
+          .addChoices(
+            { name: 'Aktif (ON)', value: 'on' },
+            { name: 'Mati (OFF)', value: 'off' }
+          )
+      ),
   ];
 }

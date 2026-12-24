@@ -37,7 +37,9 @@ import {
   controlMusic,
   destroyAllMusicSessions,
   enqueueAndPlayTracks,
+  getAllMusicSnapshots,
   getMusicSnapshot,
+  handleVoiceStateUpdate,
   isVoiceChannelValid,
   joinGuildVoiceChannel,
   leaveGuildVoice,
@@ -359,6 +361,38 @@ async function startDiscordBotInternal(useBasicIntentsOnly: boolean): Promise<vo
       await performGuildStructureScan(guild, 'ready').catch(() => undefined);
     }
     await refreshSavedPanelsOnStartup(readyClient, runtimeCtx);
+
+    // Restore persisted 24/7 voice music sessions automatically after startup
+    for (const guild of readyClient.guilds.cache.values()) {
+      const gData = ensureGuildData(store, guild.id);
+      const saved247 = gData.music247;
+      if (saved247?.enabled && saved247.voiceChannelId) {
+        const vc = guild.channels.cache.get(saved247.voiceChannelId);
+        if (vc && isVoiceChannelValid(vc)) {
+          const textCh = saved247.textChannelId
+            ? guild.channels.cache.get(saved247.textChannelId)
+            : null;
+          setTimeout(() => {
+            if (!client?.isReady() || client !== nextClient) return;
+            void joinGuildVoiceChannel(guild, vc, {
+              textChannelId: saved247.textChannelId,
+              textChannel: textCh && textCh.isTextBased() ? textCh : null,
+              mode247: true,
+              autoStart247: true,
+              onLog: (s, d) => pushLog('music', s, d),
+              onMode247Change: (enabled, voiceChannelId, textChannelId) => {
+                const target = ensureGuildData(store, guild.id);
+                target.music247 = { enabled, voiceChannelId, textChannelId };
+                saveStore(store);
+              },
+            }).catch((err) => {
+              const msg = err instanceof Error ? err.message : 'Gagal auto-join 24/7';
+              pushLog('error', `Auto-join 24/7 gagal (${guild.name})`, msg);
+            });
+          }, 3000).unref?.();
+        }
+      }
+    }
   });
 
   nextClient.on(Events.ShardDisconnect, () => {
@@ -424,6 +458,11 @@ async function startDiscordBotInternal(useBasicIntentsOnly: boolean): Promise<vo
       return;
     }
     void handleMessageUpdate(nextClient, newMsg, runtimeCtx);
+  });
+
+  nextClient.on(Events.VoiceStateUpdate, (oldState, newState) => {
+    if (client !== nextClient) return;
+    handleVoiceStateUpdate(nextClient.user?.id, oldState, newState);
   });
 
   nextClient.on(Events.GuildCreate, (guild) => {
@@ -2067,9 +2106,130 @@ app.post('/api/bridge/webhook', async (req: Request, res: Response) => {
 });
 
 // Voice & Music Player REST routes
-app.get('/api/bot/music/status', (_req: Request, res: Response) => {
-  const guildId = getPrimaryGuildId();
-  res.json(getMusicSnapshot(guildId));
+const persistMusic247 = (guildId: string) => (enabled: boolean, voiceChannelId: string, textChannelId: string | null) => {
+  const target = ensureGuildData(store, guildId);
+  target.music247 = { enabled, voiceChannelId, textChannelId };
+  saveStore(store);
+};
+
+function getConnectedMusicGuildSummaries() {
+  const sessionByGuild = new Map(getAllMusicSnapshots().map((s) => [s.guildId, s]));
+  const availableGuilds: Array<{
+    id: string;
+    name: string;
+    voiceConnected: boolean;
+    voiceChannelId: string | null;
+    voiceChannelName: string | null;
+  }> = [];
+  const activeGuilds: Array<{
+    guildId: string;
+    guildName: string;
+    voiceChannelId: string;
+    voiceChannelName: string;
+    state: 'idle' | 'playing' | 'paused' | 'buffering';
+    nowPlayingTitle: string | null;
+  }> = [];
+
+  if (client?.isReady()) {
+    for (const g of client.guilds.cache.values()) {
+      const snap = sessionByGuild.get(g.id);
+      const liveVoiceChId = snap?.voiceChannelId ?? g.members.me?.voice?.channelId ?? null;
+      const liveVoiceChName =
+        snap?.voiceChannelName ??
+        (liveVoiceChId ? g.channels.cache.get(liveVoiceChId)?.name ?? null : null);
+      const voiceConnected = Boolean(snap?.connected || liveVoiceChId);
+      availableGuilds.push({
+        id: g.id,
+        name: g.name,
+        voiceConnected,
+        voiceChannelId: liveVoiceChId,
+        voiceChannelName: liveVoiceChName,
+      });
+      if (voiceConnected && liveVoiceChId) {
+        activeGuilds.push({
+          guildId: g.id,
+          guildName: g.name,
+          voiceChannelId: liveVoiceChId,
+          voiceChannelName: liveVoiceChName ?? liveVoiceChId,
+          state: snap?.state ?? 'idle',
+          nowPlayingTitle: snap?.nowPlaying?.title ?? null,
+        });
+      }
+    }
+  } else {
+    for (const snap of sessionByGuild.values()) {
+      availableGuilds.push({
+        id: snap.guildId,
+        name: snap.guildId,
+        voiceConnected: true,
+        voiceChannelId: snap.voiceChannelId,
+        voiceChannelName: snap.voiceChannelName,
+      });
+      if (snap.voiceChannelId) {
+        activeGuilds.push({
+          guildId: snap.guildId,
+          guildName: snap.guildId,
+          voiceChannelId: snap.voiceChannelId,
+          voiceChannelName: snap.voiceChannelName ?? snap.voiceChannelId,
+          state: snap.state,
+          nowPlayingTitle: snap.nowPlaying?.title ?? null,
+        });
+      }
+    }
+  }
+
+  return { availableGuilds, activeGuilds, sessionByGuild };
+}
+
+function resolveMusicGuildId(reqGuildId?: unknown, reqChannelId?: unknown): string {
+  const explicitGuildId = isSnowflakeOrEmpty(reqGuildId);
+  if (explicitGuildId && (!client?.isReady() || client.guilds.cache.has(explicitGuildId))) {
+    return explicitGuildId;
+  }
+
+  const channelId = isSnowflakeOrEmpty(reqChannelId);
+  if (channelId && client?.isReady()) {
+    for (const g of client.guilds.cache.values()) {
+      if (g.channels.cache.has(channelId)) {
+        return g.id;
+      }
+    }
+  }
+
+  const { activeGuilds } = getConnectedMusicGuildSummaries();
+  if (activeGuilds.length > 0) {
+    return activeGuilds[0].guildId;
+  }
+
+  return getPrimaryGuildId();
+}
+
+function buildEnrichedMusicSnapshot(guildId: string) {
+  const { availableGuilds, activeGuilds } = getConnectedMusicGuildSummaries();
+  const baseSnap = getMusicSnapshot(guildId);
+  const guildObj = client?.isReady() ? client.guilds.cache.get(guildId) : undefined;
+  const guildName = guildObj?.name ?? availableGuilds.find((g) => g.id === guildId)?.name ?? null;
+  const liveVoiceChId = baseSnap.voiceChannelId ?? guildObj?.members.me?.voice?.channelId ?? null;
+  const liveVoiceChName =
+    baseSnap.voiceChannelName ??
+    (liveVoiceChId && guildObj ? guildObj.channels.cache.get(liveVoiceChId)?.name ?? null : null);
+  const saved = ensureGuildData(store, guildId).music247;
+
+  return {
+    ...baseSnap,
+    guildName,
+    connected: Boolean(baseSnap.connected || liveVoiceChId),
+    voiceChannelId: liveVoiceChId,
+    voiceChannelName: liveVoiceChName,
+    mode247: baseSnap.connected ? baseSnap.mode247 : Boolean(saved?.enabled),
+    activeGuilds,
+    availableGuilds,
+  };
+}
+
+app.get('/api/bot/music/status', (req: Request, res: Response) => {
+  const guildId = resolveMusicGuildId(req.query.guildId);
+  res.json(buildEnrichedMusicSnapshot(guildId));
 });
 
 app.post('/api/bot/music/join', async (req: Request, res: Response) => {
@@ -2077,13 +2237,14 @@ app.post('/api/bot/music/join', async (req: Request, res: Response) => {
     res.status(503).json({ error: 'Bot Discord belum online.' });
     return;
   }
-  const guildId = getPrimaryGuildId();
+  const body = req.body as { guildId?: unknown; channelId?: unknown };
+  const guildId = resolveMusicGuildId(body?.guildId, body?.channelId);
   const guild = client.guilds.cache.get(guildId);
   if (!guild) {
-    res.status(404).json({ error: 'Server Discord utama tidak ditemukan.' });
+    res.status(404).json({ error: 'Server Discord tidak ditemukan.' });
     return;
   }
-  const channelId = isSnowflakeOrEmpty((req.body as { channelId?: unknown })?.channelId);
+  const channelId = isSnowflakeOrEmpty(body?.channelId);
   if (!channelId) {
     res.status(400).json({ error: 'Pilih voice channel Discord yang valid terlebih dahulu.' });
     return;
@@ -2093,27 +2254,40 @@ app.post('/api/bot/music/join', async (req: Request, res: Response) => {
     res.status(400).json({ error: 'Channel yang dipilih bukan voice/stage channel yang valid.' });
     return;
   }
+  const savedMode247 = ensureGuildData(store, guildId).music247?.enabled ?? true;
   try {
     await joinGuildVoiceChannel(guild, channel, {
+      mode247: savedMode247,
       onLog: (s, d) => pushLog('music', s, d),
+      onMode247Change: persistMusic247(guildId),
     });
-    res.json({ ok: true, message: `Bot bergabung ke #${channel.name}.`, snapshot: getMusicSnapshot(guildId) });
+    res.json({
+      ok: true,
+      message: `Bot bergabung ke #${channel.name} (${guild.name})${savedMode247 ? ' — Mode 24/7 aktif.' : '.'}`,
+      snapshot: buildEnrichedMusicSnapshot(guildId),
+    });
   } catch (err) {
     const msg = err instanceof Error ? err.message : 'Gagal bergabung ke voice channel.';
     res.status(500).json({ error: msg });
   }
 });
 
-app.post('/api/bot/music/leave', (_req: Request, res: Response) => {
-  const guildId = getPrimaryGuildId();
-  const left = leaveGuildVoice(guildId);
+app.post('/api/bot/music/leave', (req: Request, res: Response) => {
+  const body = req.body as { guildId?: unknown };
+  const guildId = resolveMusicGuildId(body?.guildId);
+  const left = leaveGuildVoice(guildId, { manual: true });
+  const target = ensureGuildData(store, guildId);
+  if (target.music247) {
+    target.music247.enabled = false;
+    saveStore(store);
+  }
   if (left) {
     pushLog('music', 'Leave voice channel dari Dashboard', guildId);
   }
   res.json({
     ok: true,
     message: left ? 'Bot keluar dari voice channel.' : 'Bot sedang tidak berada di voice channel.',
-    snapshot: getMusicSnapshot(guildId),
+    snapshot: buildEnrichedMusicSnapshot(guildId),
   });
 });
 
@@ -2122,13 +2296,13 @@ app.post('/api/bot/music/play', async (req: Request, res: Response) => {
     res.status(503).json({ error: 'Bot Discord belum online.' });
     return;
   }
-  const guildId = getPrimaryGuildId();
+  const body = req.body as { query?: unknown; channelId?: unknown; guildId?: unknown };
+  const guildId = resolveMusicGuildId(body.guildId, body.channelId);
   const guild = client.guilds.cache.get(guildId);
   if (!guild) {
-    res.status(404).json({ error: 'Server Discord utama tidak ditemukan.' });
+    res.status(404).json({ error: 'Server Discord tidak ditemukan.' });
     return;
   }
-  const body = req.body as { query?: unknown; channelId?: unknown };
   const query = typeof body.query === 'string' ? body.query.trim().slice(0, 500) : '';
   if (!query) {
     res.status(400).json({ error: 'Masukkan link YouTube, Spotify, SoundCloud, audio langsung, atau judul lagu.' });
@@ -2138,7 +2312,8 @@ app.post('/api/bot/music/play', async (req: Request, res: Response) => {
   const currentSnap = getMusicSnapshot(guildId);
   const requestedChannelId =
     body.channelId !== undefined ? isSnowflakeOrEmpty(body.channelId) : currentSnap.voiceChannelId;
-  const targetChannelId = requestedChannelId || currentSnap.voiceChannelId;
+  const targetChannelId =
+    requestedChannelId || currentSnap.voiceChannelId || guild.members.me?.voice?.channelId || '';
   if (!targetChannelId) {
     res.status(400).json({ error: 'Pilih voice channel tujuan terlebih dahulu.' });
     return;
@@ -2149,15 +2324,18 @@ app.post('/api/bot/music/play', async (req: Request, res: Response) => {
     return;
   }
 
+  const savedMode247 = ensureGuildData(store, guildId).music247?.enabled ?? true;
   try {
     const tracks = await resolveMusicTracks(query, 'Dashboard Admin');
     const { added, startedNow, playError } = await enqueueAndPlayTracks(guild, voiceChannel, tracks, {
+      mode247: savedMode247,
       onLog: (s, d) => pushLog('music', s, d),
+      onMode247Change: persistMusic247(guildId),
     });
     if (playError) {
       res.status(502).json({
         error: playError,
-        snapshot: getMusicSnapshot(guildId),
+        snapshot: buildEnrichedMusicSnapshot(guildId),
       });
       return;
     }
@@ -2167,11 +2345,11 @@ app.post('/api/bot/music/play', async (req: Request, res: Response) => {
       startedNow,
       message:
         added > 1
-          ? `Berhasil menambahkan ${added} lagu dari playlist ke antrean.`
+          ? `Berhasil menambahkan ${added} lagu dari playlist ke antrean (${guild.name}).`
           : startedNow
-            ? `Mulai memutar ${tracks[0].title}`
+            ? `Mulai memutar ${tracks[0].title} (${guild.name})`
             : `Ditambahkan ke antrean: ${tracks[0].title}`,
-      snapshot: getMusicSnapshot(guildId),
+      snapshot: buildEnrichedMusicSnapshot(guildId),
     });
   } catch (err) {
     const msg = err instanceof Error ? err.message : 'Gagal memuat lagu tersebut.';
@@ -2184,17 +2362,17 @@ app.post('/api/bot/music/test-tone', async (req: Request, res: Response) => {
     res.status(503).json({ error: 'Bot Discord belum online.' });
     return;
   }
-  const guildId = getPrimaryGuildId();
+  const body = req.body as { channelId?: unknown; guildId?: unknown };
+  const guildId = resolveMusicGuildId(body?.guildId, body?.channelId);
   const guild = client.guilds.cache.get(guildId);
   if (!guild) {
-    res.status(404).json({ error: 'Server Discord utama tidak ditemukan.' });
+    res.status(404).json({ error: 'Server Discord tidak ditemukan.' });
     return;
   }
   const currentSnap = getMusicSnapshot(guildId);
-  const rawChannelId = (req.body as { channelId?: unknown })?.channelId;
   const targetChannelId =
-    rawChannelId !== undefined ? isSnowflakeOrEmpty(rawChannelId) : currentSnap.voiceChannelId;
-  const effectiveId = targetChannelId || currentSnap.voiceChannelId;
+    body?.channelId !== undefined ? isSnowflakeOrEmpty(body.channelId) : currentSnap.voiceChannelId;
+  const effectiveId = targetChannelId || currentSnap.voiceChannelId || guild.members.me?.voice?.channelId || '';
   if (!effectiveId) {
     res.status(400).json({ error: 'Pilih voice channel terlebih dahulu.' });
     return;
@@ -2205,17 +2383,27 @@ app.post('/api/bot/music/test-tone', async (req: Request, res: Response) => {
     return;
   }
   try {
-    const snapshot = await playVoiceTestTone(guild, channel, (s, d) => pushLog('music', s, d));
-    res.json({ ok: true, message: `Nada tes audio diputar di #${channel.name}.`, snapshot });
+    await playVoiceTestTone(guild, channel, (s, d) => pushLog('music', s, d));
+    res.json({
+      ok: true,
+      message: `Nada tes audio diputar di #${channel.name} (${guild.name}).`,
+      snapshot: buildEnrichedMusicSnapshot(guildId),
+    });
   } catch (err) {
     const msg = err instanceof Error ? err.message : 'Gagal memutar nada tes.';
     res.status(500).json({ error: msg });
   }
 });
 
-app.post('/api/bot/music/control', (req: Request, res: Response) => {
-  const guildId = getPrimaryGuildId();
-  const body = req.body as { action?: unknown; value?: unknown; index?: unknown };
+app.post('/api/bot/music/control', async (req: Request, res: Response) => {
+  const body = req.body as {
+    action?: unknown;
+    value?: unknown;
+    index?: unknown;
+    channelId?: unknown;
+    guildId?: unknown;
+  };
+  const guildId = resolveMusicGuildId(body.guildId, body.channelId);
   const validActions = new Set([
     'pause',
     'resume',
@@ -2225,6 +2413,7 @@ app.post('/api/bot/music/control', (req: Request, res: Response) => {
     'shuffle',
     'loop',
     'autoplay',
+    'mode247',
     'volume',
     'remove',
   ]);
@@ -2236,13 +2425,76 @@ app.post('/api/bot/music/control', (req: Request, res: Response) => {
   const value =
     typeof body.value === 'string' || typeof body.value === 'number' ? body.value : undefined;
   const index = typeof body.index === 'number' ? body.index : undefined;
+
+  if (action === 'mode247') {
+    const currentSnap = getMusicSnapshot(guildId);
+    const requested = typeof value === 'string' ? value.toLowerCase() : '';
+    const turnOn = requested === 'on' || (!requested && !ensureGuildData(store, guildId).music247?.enabled);
+    if (!currentSnap.connected) {
+      if (!turnOn) {
+        const target = ensureGuildData(store, guildId);
+        target.music247 = {
+          enabled: false,
+          voiceChannelId: target.music247?.voiceChannelId ?? '',
+          textChannelId: target.music247?.textChannelId ?? null,
+        };
+        saveStore(store);
+        res.json({
+          ok: true,
+          message: 'Mode 24/7: **MATI**.',
+          snapshot: buildEnrichedMusicSnapshot(guildId),
+        });
+        return;
+      }
+      if (!client?.isReady()) {
+        res.status(503).json({ error: 'Bot Discord belum online.' });
+        return;
+      }
+      const guild = client.guilds.cache.get(guildId);
+      if (!guild) {
+        res.status(404).json({ error: 'Server Discord tidak ditemukan.' });
+        return;
+      }
+      const targetChannelId =
+        isSnowflakeOrEmpty(body.channelId) ||
+        guild.members.me?.voice?.channelId ||
+        ensureGuildData(store, guildId).music247?.voiceChannelId ||
+        '';
+      const voiceChannel = targetChannelId ? guild.channels.cache.get(targetChannelId) : null;
+      if (!voiceChannel || !isVoiceChannelValid(voiceChannel)) {
+        res.status(400).json({ error: 'Pilih voice channel terlebih dahulu untuk mengaktifkan Mode 24/7.' });
+        return;
+      }
+      try {
+        await joinGuildVoiceChannel(guild, voiceChannel, {
+          mode247: true,
+          autoStart247: true,
+          onLog: (s, d) => pushLog('music', s, d),
+          onMode247Change: persistMusic247(guildId),
+        });
+        res.json({
+          ok: true,
+          message: `Mode 24/7 aktif di #${voiceChannel.name} (${guild.name}) — bot otomatis putar lagu 24 jam nonstop & tidak ikut keluar.`,
+          snapshot: buildEnrichedMusicSnapshot(guildId),
+        });
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : 'Gagal mengaktifkan Mode 24/7.';
+        res.status(500).json({ error: msg });
+      }
+      return;
+    }
+  }
+
   const result = controlMusic(
     guildId,
-    action as 'pause' | 'resume' | 'toggle' | 'skip' | 'stop' | 'shuffle' | 'loop' | 'autoplay' | 'volume' | 'remove',
+    action as 'pause' | 'resume' | 'toggle' | 'skip' | 'stop' | 'shuffle' | 'loop' | 'autoplay' | 'mode247' | 'volume' | 'remove',
     value,
     index
   );
-  res.status(result.ok ? 200 : 400).json(result);
+  res.status(result.ok ? 200 : 400).json({
+    ...result,
+    snapshot: buildEnrichedMusicSnapshot(guildId),
+  });
 });
 
 let selfPingTimer: ReturnType<typeof setInterval> | null = null;

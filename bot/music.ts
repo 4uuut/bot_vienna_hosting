@@ -64,6 +64,9 @@ interface GuildMusicSession {
   volume: number;
   loopMode: MusicLoopMode;
   autoplay: boolean;
+  mode247: boolean;
+  invitedByUserId: string | null;
+  manualLeave: boolean;
   suppressAutoplayOnce: boolean;
   autoplayInFlight: boolean;
   state: 'idle' | 'playing' | 'paused' | 'buffering';
@@ -72,8 +75,10 @@ interface GuildMusicSession {
   playbackGeneration: number;
   isAdvancing: boolean;
   idleTimer: NodeJS.Timeout | null;
+  retry247Timer: NodeJS.Timeout | null;
   destroyed: boolean;
   onLog?: MusicLogFn;
+  onMode247Change?: (enabled: boolean, voiceChannelId: string, textChannelId: string | null) => void;
   guild?: Guild;
 }
 
@@ -81,6 +86,12 @@ const MAX_QUEUE_LENGTH = 100;
 const MAX_PLAYLIST_IMPORT = 25;
 const MAX_HISTORY_LENGTH = 50;
 const IDLE_DISCONNECT_MS = 5 * 60 * 1000;
+const RETRY_247_AUTOPLAY_MS = 4 * 1000;
+const AUTO_START_EMPTY_QUEUE_MS = 3 * 1000;
+const REJOIN_247_DELAY_MS = 5 * 1000;
+const MAX_AUTOPLAY_SKIP_ATTEMPTS = 6;
+const UNPLAYABLE_CACHE_TTL_MS = 30 * 60 * 1000;
+const MAX_UNPLAYABLE_CACHE_SIZE = 200;
 const SOUNDCLOUD_CLIENT_TTL_MS = 6 * 60 * 60 * 1000;
 const FFMPEG_PROTOCOL_WHITELIST = 'https,tls,tcp,crypto,http,httpproxy';
 const AUTOPLAY_FALLBACK_QUERIES = [
@@ -89,9 +100,14 @@ const AUTOPLAY_FALLBACK_QUERIES = [
   'dangdut koplo viral terbaru',
   'acoustic indonesia popular',
   'music chill trending indonesia',
+  'indie indonesia santai',
+  'english pop hits chill',
+  'lofi chill beats music',
 ];
 
 const sessions = new Map<string, GuildMusicSession>();
+const pendingRejoinTimers = new Map<string, NodeJS.Timeout>();
+const unplayableTrackCache = new Map<string, number>();
 let sharedYtdl: Ytdl | null = null;
 let sodiumReadyStarted = false;
 let cachedScClientId: { id: string; fetchedAt: number } | null = null;
@@ -950,11 +966,115 @@ async function resolveSingleYouTubeVideo(videoUrl: string, requestedBy: string):
   }
 }
 
+const UNAVAILABLE_TITLE_RX = /\b(deleted video|private video|unavailable|removed by user|removed by copyright|video removed|track removed|audio removed|blocked)\b/i;
+
 function normalizeTrackKey(track: Pick<InternalTrack, 'title' | 'url'>): string {
   return `${track.url.toLowerCase()}::${cleanSearchQuery(track.title).toLowerCase()}`;
 }
 
-async function searchSoundCloudCandidates(query: string, limit = 10): Promise<InternalTrack[]> {
+function getActiveUnplayableKeys(now = Date.now()): Set<string> {
+  const keys = new Set<string>();
+  for (const [key, expiresAt] of unplayableTrackCache.entries()) {
+    if (expiresAt <= now) {
+      unplayableTrackCache.delete(key);
+    } else {
+      keys.add(key);
+    }
+  }
+  return keys;
+}
+
+export function markTrackUnplayable(track: Pick<InternalTrack, 'title' | 'url'>, now = Date.now()): void {
+  const expiresAt = now + UNPLAYABLE_CACHE_TTL_MS;
+  const key = normalizeTrackKey(track);
+  const titleKey = cleanSearchQuery(track.title).toLowerCase();
+  unplayableTrackCache.set(key, expiresAt);
+  if (titleKey) {
+    unplayableTrackCache.set(`title::${titleKey}`, expiresAt);
+  }
+  if (unplayableTrackCache.size > MAX_UNPLAYABLE_CACHE_SIZE) {
+    const oldestKey = unplayableTrackCache.keys().next().value;
+    if (oldestKey) unplayableTrackCache.delete(oldestKey);
+  }
+}
+
+export function isAutoplayCandidatePlayable(
+  track: Pick<InternalTrack, 'title' | 'url' | 'durationSec'>,
+  excludeKeys: Set<string>,
+  unplayableKeys: Set<string> = getActiveUnplayableKeys()
+): boolean {
+  if (!track.title?.trim() || !track.url?.trim()) return false;
+  if (!isSafeHttpsUrl(track.url)) return false;
+  if (UNAVAILABLE_TITLE_RX.test(track.title)) return false;
+  if (isShortPreviewTitle(track.title, '')) return false;
+  if (track.durationSec !== null && (track.durationSec < 65 || track.durationSec > 15 * 60)) {
+    return false;
+  }
+  const key = normalizeTrackKey(track);
+  const titleKey = cleanSearchQuery(track.title).toLowerCase();
+  if (excludeKeys.has(key) || (titleKey && excludeKeys.has(`title::${titleKey}`))) {
+    return false;
+  }
+  if (unplayableKeys.has(key) || (titleKey && unplayableKeys.has(`title::${titleKey}`))) {
+    return false;
+  }
+  return true;
+}
+
+function shuffleInPlace<T>(items: T[]): T[] {
+  for (let i = items.length - 1; i > 0; i--) {
+    const j = crypto.randomInt(0, i + 1);
+    [items[i], items[j]] = [items[j], items[i]];
+  }
+  return items;
+}
+
+async function searchAudiusCandidates(query: string, limit = 10): Promise<InternalTrack[]> {
+  const cleaned = cleanSearchQuery(query) || query.trim();
+  if (!cleaned) return [];
+  try {
+    const apiUrl = `https://discoveryprovider.audius.co/v1/tracks/search?query=${encodeURIComponent(cleaned)}&limit=${limit}&app_name=GuardSistemLinuxStore`;
+    const res = await fetch(apiUrl, { signal: AbortSignal.timeout(6000) });
+    if (!res.ok) return [];
+    const json = (await res.json()) as {
+      data?: Array<{
+        id?: string;
+        title?: string;
+        duration?: number;
+        user?: { name?: string };
+        artwork?: { '480x480'?: string };
+        is_streamable?: boolean;
+      }>;
+    };
+    const out: InternalTrack[] = [];
+    for (const item of json.data ?? []) {
+      if (!item.id || !item.title || item.is_streamable === false) continue;
+      const durSec = typeof item.duration === 'number' && item.duration > 0 ? Math.round(item.duration) : null;
+      if (durSec !== null && (durSec < 65 || durSec > 15 * 60)) continue;
+      if (isShortPreviewTitle(item.title, cleaned)) continue;
+      const streamUrl = `https://discoveryprovider.audius.co/v1/tracks/${encodeURIComponent(item.id)}/stream?app_name=GuardSistemLinuxStore`;
+      if (!isSafeHttpsUrl(streamUrl)) continue;
+      const thumb = item.artwork?.['480x480'] && isSafeHttpsUrl(item.artwork['480x480']) ? item.artwork['480x480'] : null;
+      out.push({
+        id: crypto.randomUUID().slice(0, 8),
+        title: item.title.trim().slice(0, 180),
+        artist: (item.user?.name || 'Audius').slice(0, 120),
+        url: streamUrl,
+        source: 'direct',
+        durationSec: durSec,
+        durationFormatted: formatSeconds(durSec),
+        thumbnailUrl: thumb,
+        requestedBy: 'Autoplay (Otomatis)',
+        audioLookupQuery: `${item.title} ${item.user?.name ?? ''}`.trim(),
+      });
+    }
+    return shuffleInPlace(out);
+  } catch {
+    return [];
+  }
+}
+
+async function searchSoundCloudCandidates(query: string, limit = 12): Promise<InternalTrack[]> {
   const cleaned = cleanSearchQuery(query) || query.trim();
   if (!cleaned) return [];
   const clientId = await getSoundCloudClientId();
@@ -974,11 +1094,16 @@ async function searchSoundCloudCandidates(query: string, limit = 10): Promise<In
       const durSec = typeof sc.duration === 'number' && sc.duration > 0 ? Math.round(sc.duration / 1000) : null;
       const thumb = sc.artwork_url && isSafeHttpsUrl(sc.artwork_url) ? sc.artwork_url : null;
       const title = sc.title.trim().slice(0, 180);
+      const trackUrl =
+        sc.permalink_url && isSafeHttpsUrl(sc.permalink_url)
+          ? sc.permalink_url
+          : '';
+      if (!trackUrl) continue;
       out.push({
         id: crypto.randomUUID().slice(0, 8),
         title,
         artist: (sc.user?.username || 'SoundCloud').slice(0, 120),
-        url: sc.permalink_url && isSafeHttpsUrl(sc.permalink_url) ? sc.permalink_url : `https://soundcloud.com/search?q=${encodeURIComponent(cleaned)}`,
+        url: trackUrl,
         source: 'soundcloud',
         durationSec: durSec,
         durationFormatted: formatSeconds(durSec),
@@ -987,7 +1112,7 @@ async function searchSoundCloudCandidates(query: string, limit = 10): Promise<In
         audioLookupQuery: `${title} ${sc.user?.username ?? ''}`.trim(),
       });
     }
-    return out;
+    return shuffleInPlace(out);
   } catch {
     return [];
   }
@@ -999,10 +1124,12 @@ async function findRelatedTracks(
   requestedBy: string,
   maxCount = 1
 ): Promise<InternalTrack[]> {
+  const unplayableKeys = getActiveUnplayableKeys();
   const seedTitle = seedTrack ? cleanSearchQuery(seedTrack.title) : '';
-  const seedArtist = seedTrack?.artist && !/^(youtube|spotify|soundcloud|streaming|audius)$/i.test(seedTrack.artist.trim())
-    ? seedTrack.artist.replace(/\s*(channel|official|vevo|music)$/i, '').trim()
-    : '';
+  const seedArtist =
+    seedTrack?.artist && !/^(youtube|spotify|soundcloud|streaming|audius)$/i.test(seedTrack.artist.trim())
+      ? seedTrack.artist.replace(/\s*(channel|official|vevo|music)$/i, '').trim()
+      : '';
   const candidateQueries: string[] = [];
   if (seedArtist) {
     candidateQueries.push(`${seedArtist} lagu`);
@@ -1010,24 +1137,20 @@ async function findRelatedTracks(
   if (seedTitle) {
     candidateQueries.push(seedTitle.split(/\s+/).slice(0, 4).join(' '));
   }
-  if (candidateQueries.length === 0) {
-    const startIdx = crypto.randomInt(0, AUTOPLAY_FALLBACK_QUERIES.length);
-    candidateQueries.push(AUTOPLAY_FALLBACK_QUERIES[startIdx]);
-    candidateQueries.push(AUTOPLAY_FALLBACK_QUERIES[(startIdx + 1) % AUTOPLAY_FALLBACK_QUERIES.length]);
-  }
+  const startIdx = crypto.randomInt(0, AUTOPLAY_FALLBACK_QUERIES.length);
+  candidateQueries.push(AUTOPLAY_FALLBACK_QUERIES[startIdx]);
+  candidateQueries.push(AUTOPLAY_FALLBACK_QUERIES[(startIdx + 1) % AUTOPLAY_FALLBACK_QUERIES.length]);
 
   const collected: InternalTrack[] = [];
   const seenLocal = new Set(excludeKeys);
+  const ytBlocked = Date.now() < youtubeAudioBlockedUntil;
 
   const acceptCandidate = (t: InternalTrack): boolean => {
+    if (!isAutoplayCandidatePlayable(t, seenLocal, unplayableKeys)) {
+      return false;
+    }
     const key = normalizeTrackKey(t);
     const titleKey = cleanSearchQuery(t.title).toLowerCase();
-    if (seenLocal.has(key) || (titleKey && seenLocal.has(`title::${titleKey}`))) {
-      return false;
-    }
-    if (t.durationSec !== null && (t.durationSec < 60 || t.durationSec > 15 * 60)) {
-      return false;
-    }
     seenLocal.add(key);
     if (titleKey) seenLocal.add(`title::${titleKey}`);
     collected.push({ ...t, requestedBy });
@@ -1036,12 +1159,26 @@ async function findRelatedTracks(
 
   for (const q of candidateQueries) {
     if (collected.length >= maxCount) break;
-    const ytResults = await YouTube.search(q, { limit: Math.max(12, maxCount + 4), type: 'video' }).catch(() => []);
-    const shuffledYt = [...ytResults];
-    for (let i = shuffledYt.length - 1; i > 0; i--) {
-      const j = crypto.randomInt(0, i + 1);
-      [shuffledYt[i], shuffledYt[j]] = [shuffledYt[j], shuffledYt[i]];
+
+    // Prioritize directly playable SoundCloud full-length tracks when YouTube audio is blocked/cooldown
+    if (ytBlocked) {
+      const scResults = await searchSoundCloudCandidates(q, Math.max(12, maxCount + 6));
+      for (const sc of scResults) {
+        if (collected.length >= maxCount) break;
+        acceptCandidate(sc);
+      }
+      if (collected.length < maxCount) {
+        const audiusResults = await searchAudiusCandidates(q, Math.max(10, maxCount + 4));
+        for (const au of audiusResults) {
+          if (collected.length >= maxCount) break;
+          acceptCandidate(au);
+        }
+      }
+      continue;
     }
+
+    const ytResults = await YouTube.search(q, { limit: Math.max(12, maxCount + 4), type: 'video' }).catch(() => []);
+    const shuffledYt = shuffleInPlace([...ytResults]);
     for (const vid of shuffledYt) {
       if (collected.length >= maxCount) break;
       const mapped = mapYouTubeVideoToTrack(vid, requestedBy);
@@ -1049,28 +1186,42 @@ async function findRelatedTracks(
     }
 
     if (collected.length < maxCount) {
-      const scResults = await searchSoundCloudCandidates(q, 10);
+      const scResults = await searchSoundCloudCandidates(q, 12);
       for (const sc of scResults) {
         if (collected.length >= maxCount) break;
         acceptCandidate(sc);
       }
     }
+
+    if (collected.length < maxCount) {
+      const audiusResults = await searchAudiusCandidates(q, 10);
+      for (const au of audiusResults) {
+        if (collected.length >= maxCount) break;
+        acceptCandidate(au);
+      }
+    }
   }
 
-  // Last-resort fallback: pick from general popular Indonesian/chill queries if seed gave nothing
+  // Last-resort fallback: if history excluded everything, relax history (still strictly block unplayable!)
   if (collected.length === 0) {
+    const emptyHistory = new Set<string>();
     const fallbackQuery = AUTOPLAY_FALLBACK_QUERIES[crypto.randomInt(0, AUTOPLAY_FALLBACK_QUERIES.length)];
-    const ytFallback = await YouTube.search(fallbackQuery, { limit: 10, type: 'video' }).catch(() => []);
-    for (const vid of ytFallback) {
+    const scFallback = await searchSoundCloudCandidates(fallbackQuery, 15);
+    for (const sc of scFallback) {
       if (collected.length >= maxCount) break;
-      const mapped = mapYouTubeVideoToTrack(vid, requestedBy);
-      if (mapped) acceptCandidate(mapped);
+      if (isAutoplayCandidatePlayable(sc, emptyHistory, unplayableKeys)) {
+        emptyHistory.add(normalizeTrackKey(sc));
+        collected.push({ ...sc, requestedBy });
+      }
     }
-    if (collected.length === 0) {
-      const scFallback = await searchSoundCloudCandidates(fallbackQuery, 10);
-      for (const sc of scFallback) {
+    if (collected.length < maxCount) {
+      const audiusFallback = await searchAudiusCandidates(fallbackQuery, 12);
+      for (const au of audiusFallback) {
         if (collected.length >= maxCount) break;
-        acceptCandidate(sc);
+        if (isAutoplayCandidatePlayable(au, emptyHistory, unplayableKeys)) {
+          emptyHistory.add(normalizeTrackKey(au));
+          collected.push({ ...au, requestedBy });
+        }
       }
     }
   }
@@ -1232,16 +1383,86 @@ function clearIdleTimer(session: GuildMusicSession): void {
   }
 }
 
+function clearRetry247Timer(session: GuildMusicSession): void {
+  if (session.retry247Timer) {
+    clearTimeout(session.retry247Timer);
+    session.retry247Timer = null;
+  }
+}
+
+function clearPendingRejoinTimer(guildId: string): void {
+  const existing = pendingRejoinTimers.get(guildId);
+  if (existing) {
+    clearTimeout(existing);
+    pendingRejoinTimers.delete(guildId);
+  }
+}
+
+function schedule247AutoplayRetry(session: GuildMusicSession, delayMs = RETRY_247_AUTOPLAY_MS): void {
+  clearRetry247Timer(session);
+  if (session.destroyed || session.manualLeave || !session.mode247 || !session.autoplay || session.suppressAutoplayOnce) {
+    return;
+  }
+  session.retry247Timer = setTimeout(() => {
+    session.retry247Timer = null;
+    if (session.destroyed || session.manualLeave || !session.mode247 || !session.autoplay || session.suppressAutoplayOnce) {
+      return;
+    }
+    if (!session.nowPlaying && session.queue.length === 0 && session.state === 'idle') {
+      session.consecutiveErrors = 0;
+      void playNextTrack(session);
+    }
+  }, delayMs);
+  session.retry247Timer.unref?.();
+}
+
 function scheduleIdleDisconnect(session: GuildMusicSession): void {
   clearIdleTimer(session);
+  // In 24/7 mode, never auto-leave voice channel even when idle or after the inviter leaves.
+  if (session.mode247) {
+    return;
+  }
   session.idleTimer = setTimeout(() => {
-    if (session.destroyed) return;
+    if (session.destroyed || session.mode247) return;
     if (!session.nowPlaying && session.queue.length === 0) {
       session.onLog?.('Auto-leave voice channel', `Idle 5 menit di #${session.voiceChannelName}`);
-      leaveGuildVoice(session.guildId);
+      leaveGuildVoice(session.guildId, { manual: true });
     }
   }, IDLE_DISCONNECT_MS);
   session.idleTimer.unref?.();
+}
+
+function schedule247Rejoin(params: {
+  guild: Guild;
+  voiceChannelId: string;
+  textChannelId: string | null;
+  textChannel: TextBasedChannel | null;
+  invitedByUserId: string | null;
+  onLog?: MusicLogFn;
+  onMode247Change?: (enabled: boolean, voiceChannelId: string, textChannelId: string | null) => void;
+}): void {
+  const { guild, voiceChannelId } = params;
+  clearPendingRejoinTimer(guild.id);
+  const timer = setTimeout(() => {
+    pendingRejoinTimers.delete(guild.id);
+    const channel = guild.channels.cache.get(voiceChannelId);
+    if (!channel || !isVoiceChannelValid(channel)) return;
+    params.onLog?.('Mode 24/7: menyambung ulang voice...', `#${channel.name}`);
+    void joinGuildVoiceChannel(guild, channel, {
+      textChannelId: params.textChannelId,
+      textChannel: params.textChannel,
+      invitedByUserId: params.invitedByUserId,
+      mode247: true,
+      autoStart247: true,
+      onLog: params.onLog,
+      onMode247Change: params.onMode247Change,
+    }).catch((err) => {
+      const msg = err instanceof Error ? err.message : String(err);
+      params.onLog?.('Mode 24/7 gagal sambung ulang', msg);
+    });
+  }, REJOIN_247_DELAY_MS);
+  timer.unref?.();
+  pendingRejoinTimers.set(guild.id, timer);
 }
 
 export function buildFfmpegOpusArgs(
@@ -1681,24 +1902,30 @@ async function playNextTrack(session: GuildMusicSession): Promise<string | null>
       const canAutoplay =
         session.autoplay &&
         !session.suppressAutoplayOnce &&
-        !session.autoplayInFlight &&
-        session.lastPlayedTrack?.id !== 'test-tone';
+        !session.autoplayInFlight;
 
       if (canAutoplay) {
         session.autoplayInFlight = true;
         try {
+          // If the previous song was a test tone or failed repeatedly, switch to a fresh random seed.
+          const effectiveSeed =
+            session.lastPlayedTrack?.id === 'test-tone' || session.consecutiveErrors >= 2
+              ? null
+              : session.lastPlayedTrack;
           const picked = await findRelatedTracks(
-            session.lastPlayedTrack,
+            effectiveSeed,
             new Set(session.history),
             'Autoplay (Otomatis)',
-            1
+            6
           );
-          if (picked[0] && !session.destroyed && generation === session.playbackGeneration && session.queue.length === 0) {
+          if (picked.length > 0 && !session.destroyed && generation === session.playbackGeneration && session.queue.length === 0) {
             next = picked[0];
+            // Queue the remaining verified playable backups briefly? No — keep queue visually clean for users,
+            // only fall back through them internally on error via retry!
             startedViaAutoplay = true;
           }
         } catch {
-          // Ignore autoplay lookup failure and fall back to idle
+          // Fall through to retry timer
         } finally {
           session.autoplayInFlight = false;
         }
@@ -1715,11 +1942,16 @@ async function playNextTrack(session: GuildMusicSession): Promise<string | null>
     if (!next) {
       session.nowPlaying = null;
       session.state = 'idle';
-      scheduleIdleDisconnect(session);
+      if (session.mode247 && session.autoplay && !session.suppressAutoplayOnce) {
+        schedule247AutoplayRetry(session);
+      } else {
+        scheduleIdleDisconnect(session);
+      }
       return null;
     }
 
     clearIdleTimer(session);
+    clearRetry247Timer(session);
     session.nowPlaying = next;
     session.state = 'buffering';
     session.lastError = null;
@@ -1749,14 +1981,23 @@ async function playNextTrack(session: GuildMusicSession): Promise<string | null>
       const msg = err instanceof Error ? err.message : String(err);
       session.lastError = msg;
       session.consecutiveErrors += 1;
-      session.onLog?.('Gagal memutar lagu', `${next.title}: ${msg}`);
+      // Remember unplayable tracks so autoplay skips them and never goes silent retrying dead URLs.
+      markTrackUnplayable(next);
+      session.onLog?.('Lewati lagu tidak bisa diputar', `${next.title}: ${msg}`);
       cleanupCurrentStream(session);
-      if (session.consecutiveErrors < 3 && (session.queue.length > 0 || (session.autoplay && !session.suppressAutoplayOnce))) {
+      if (
+        session.consecutiveErrors < MAX_AUTOPLAY_SKIP_ATTEMPTS &&
+        (session.queue.length > 0 || (session.autoplay && !session.suppressAutoplayOnce))
+      ) {
         return await playNextTrack(session);
       }
       session.nowPlaying = null;
       session.state = 'idle';
-      scheduleIdleDisconnect(session);
+      if (session.mode247 && session.autoplay && !session.suppressAutoplayOnce) {
+        schedule247AutoplayRetry(session, RETRY_247_AUTOPLAY_MS);
+      } else {
+        scheduleIdleDisconnect(session);
+      }
       return msg;
     }
   } finally {
@@ -1794,6 +2035,25 @@ export async function playVoiceTestTone(
 }
 
 function attachConnectionListeners(session: GuildMusicSession, connection: VoiceConnection): void {
+  const handleUnrecoverableDisconnect = () => {
+    const canRejoin = session.mode247 && !session.manualLeave && Boolean(session.guild);
+    const rejoinPayload = canRejoin && session.guild
+      ? {
+          guild: session.guild,
+          voiceChannelId: session.voiceChannelId,
+          textChannelId: session.textChannelId,
+          textChannel: session.textChannel,
+          invitedByUserId: session.invitedByUserId,
+          onLog: session.onLog,
+          onMode247Change: session.onMode247Change,
+        }
+      : null;
+    leaveGuildVoice(session.guildId, { manual: !canRejoin });
+    if (rejoinPayload) {
+      schedule247Rejoin(rejoinPayload);
+    }
+  };
+
   connection.on(VoiceConnectionStatus.Disconnected, async (_oldState, newState) => {
     if (session.destroyed || session.connection !== connection) return;
 
@@ -1806,7 +2066,7 @@ function attachConnectionListeners(session: GuildMusicSession, connection: Voice
         await entersState(connection, VoiceConnectionStatus.Connecting, 5000);
         return;
       } catch {
-        leaveGuildVoice(session.guildId);
+        handleUnrecoverableDisconnect();
         return;
       }
     }
@@ -1825,10 +2085,10 @@ function attachConnectionListeners(session: GuildMusicSession, connection: Voice
           await entersState(connection, VoiceConnectionStatus.Ready, 10_000);
           return;
         } catch {
-          // Fall through to leave cleanly
+          // Fall through
         }
       }
-      leaveGuildVoice(session.guildId);
+      handleUnrecoverableDisconnect();
     }
   });
 
@@ -1839,12 +2099,82 @@ function attachConnectionListeners(session: GuildMusicSession, connection: Voice
   });
 }
 
+export interface VoiceStateUpdateLike {
+  id: string;
+  channelId: string | null;
+  guild: {
+    id: string;
+    channels?: { cache?: { get?: (id: string) => { name?: string } | undefined } };
+  };
+  channel?: { name?: string } | null;
+}
+
+export function handleVoiceStateUpdate(
+  botUserId: string | null | undefined,
+  oldState: VoiceStateUpdateLike,
+  newState: VoiceStateUpdateLike
+): 'no_session' | 'ignored_human_leave' | 'bot_moved' | 'scheduled_rejoin' | 'ignored' {
+  const guildId = newState.guild?.id ?? oldState.guild?.id;
+  if (!guildId) return 'no_session';
+  const session = sessions.get(guildId);
+  if (!session || session.destroyed) return 'no_session';
+
+  // Never follow the inviter (or any other human user) out when they leave the voice channel.
+  if (!botUserId || oldState.id !== botUserId) {
+    if (oldState.channelId === session.voiceChannelId && newState.channelId !== session.voiceChannelId) {
+      return 'ignored_human_leave';
+    }
+    return 'ignored';
+  }
+
+  // Bot itself was moved to a different voice channel -> follow seamlessly and persist if 24/7.
+  if (newState.channelId && newState.channelId !== session.voiceChannelId) {
+    session.voiceChannelId = newState.channelId;
+    const newName =
+      newState.channel?.name ??
+      newState.guild.channels?.cache?.get?.(newState.channelId)?.name ??
+      session.voiceChannelName;
+    session.voiceChannelName = newName;
+    if (session.mode247) {
+      session.onMode247Change?.(true, session.voiceChannelId, session.textChannelId);
+    }
+    return 'bot_moved';
+  }
+
+  // Bot itself was disconnected unexpectedly while 24/7 mode is active -> schedule auto-rejoin.
+  if (oldState.channelId && !newState.channelId && session.mode247 && !session.manualLeave && session.guild) {
+    const rejoinPayload = {
+      guild: session.guild,
+      voiceChannelId: session.voiceChannelId,
+      textChannelId: session.textChannelId,
+      textChannel: session.textChannel,
+      invitedByUserId: session.invitedByUserId,
+      onLog: session.onLog,
+      onMode247Change: session.onMode247Change,
+    };
+    leaveGuildVoice(guildId, { manual: false });
+    schedule247Rejoin(rejoinPayload);
+    return 'scheduled_rejoin';
+  }
+
+  return 'ignored';
+}
+
 export async function joinGuildVoiceChannel(
   guild: Guild,
   voiceChannel: VoiceBasedChannel,
-  options?: { textChannelId?: string | null; textChannel?: TextBasedChannel | null; onLog?: MusicLogFn }
+  options?: {
+    textChannelId?: string | null;
+    textChannel?: TextBasedChannel | null;
+    invitedByUserId?: string | null;
+    mode247?: boolean;
+    autoStart247?: boolean;
+    onLog?: MusicLogFn;
+    onMode247Change?: (enabled: boolean, voiceChannelId: string, textChannelId: string | null) => void;
+  }
 ): Promise<GuildMusicSession> {
   ensureSodiumReady();
+  clearPendingRejoinTimer(guild.id);
 
   // Check bot voice permissions explicitly so users get actionable errors instead of silence
   const me = guild.members?.me;
@@ -1865,14 +2195,29 @@ export async function joinGuildVoiceChannel(
     existing.voiceChannelId = voiceChannel.id;
     existing.voiceChannelName = voiceChannel.name;
     existing.guild = guild;
+    existing.manualLeave = false;
     if (options?.textChannelId !== undefined) {
       existing.textChannelId = options.textChannelId;
     }
     if (options?.textChannel) {
       existing.textChannel = options.textChannel;
     }
+    if (options?.invitedByUserId !== undefined) {
+      existing.invitedByUserId = options.invitedByUserId;
+    }
+    if (options?.mode247 !== undefined) {
+      existing.mode247 = options.mode247;
+      if (existing.mode247) {
+        existing.autoplay = true;
+        existing.suppressAutoplayOnce = false;
+        clearIdleTimer(existing);
+      }
+    }
     if (options?.onLog) {
       existing.onLog = options.onLog;
+    }
+    if (options?.onMode247Change) {
+      existing.onMode247Change = options.onMode247Change;
     }
     if (existing.connection.joinConfig.channelId !== voiceChannel.id) {
       const moved = joinVoiceChannel({
@@ -1889,6 +2234,14 @@ export async function joinGuildVoiceChannel(
     }
     if (voiceChannel.type === ChannelType.GuildStageVoice) {
       await guild.members.me?.voice?.setSuppressed(false).catch(() => undefined);
+    }
+    if (existing.mode247) {
+      existing.onMode247Change?.(true, existing.voiceChannelId, existing.textChannelId);
+    }
+    if (options?.autoStart247 && existing.mode247 && !existing.nowPlaying && existing.state === 'idle' && existing.queue.length === 0) {
+      void playNextTrack(existing);
+    } else if (existing.mode247 && existing.autoplay && !existing.nowPlaying && existing.state === 'idle' && existing.queue.length === 0) {
+      schedule247AutoplayRetry(existing, AUTO_START_EMPTY_QUEUE_MS);
     }
     return existing;
   }
@@ -1908,6 +2261,8 @@ export async function joinGuildVoiceChannel(
     },
   });
 
+  const mode247Enabled = options?.mode247 ?? true;
+
   const session: GuildMusicSession = {
     guildId: guild.id,
     voiceChannelId: voiceChannel.id,
@@ -1926,6 +2281,9 @@ export async function joinGuildVoiceChannel(
     volume: 85,
     loopMode: 'off',
     autoplay: true,
+    mode247: mode247Enabled,
+    invitedByUserId: options?.invitedByUserId ?? null,
+    manualLeave: false,
     suppressAutoplayOnce: false,
     autoplayInFlight: false,
     state: 'idle',
@@ -1934,8 +2292,10 @@ export async function joinGuildVoiceChannel(
     playbackGeneration: 0,
     isAdvancing: false,
     idleTimer: null,
+    retry247Timer: null,
     destroyed: false,
     onLog: options?.onLog,
+    onMode247Change: options?.onMode247Change,
     guild,
   };
 
@@ -1981,22 +2341,44 @@ export async function joinGuildVoiceChannel(
       await guild.members.me?.voice?.setSuppressed(false).catch(() => undefined);
     }
   } catch {
-    leaveGuildVoice(guild.id);
+    leaveGuildVoice(guild.id, { manual: false });
     throw new Error(
       `Bot gagal masuk ke voice channel #${voiceChannel.name}. Pastikan bot punya izin Connect & Speak.`
     );
   }
 
-  options?.onLog?.(`Join voice channel #${voiceChannel.name}`, `Server: ${guild.name}`);
-  scheduleIdleDisconnect(session);
+  options?.onLog?.(
+    `Join voice channel #${voiceChannel.name}${session.mode247 ? ' (Mode 24/7)' : ''}`,
+    `Server: ${guild.name}`
+  );
+  if (session.mode247) {
+    session.onMode247Change?.(true, session.voiceChannelId, session.textChannelId);
+  }
+  if (options?.autoStart247 && session.mode247 && !session.nowPlaying && session.queue.length === 0) {
+    void playNextTrack(session);
+  } else if (session.mode247 && session.autoplay && !session.nowPlaying && session.queue.length === 0) {
+    // Auto-detect empty queue shortly after joining so the bot never sits silent.
+    schedule247AutoplayRetry(session, AUTO_START_EMPTY_QUEUE_MS);
+  } else {
+    scheduleIdleDisconnect(session);
+  }
   return session;
 }
 
-export function leaveGuildVoice(guildId: string): boolean {
+export function leaveGuildVoice(guildId: string, options?: { manual?: boolean }): boolean {
+  const isManual = options?.manual ?? true;
+  if (isManual) {
+    clearPendingRejoinTimer(guildId);
+  }
   const session = sessions.get(guildId);
   if (!session) return false;
+  session.manualLeave = isManual;
   session.destroyed = true;
   clearIdleTimer(session);
+  clearRetry247Timer(session);
+  if (isManual) {
+    session.onMode247Change?.(false, session.voiceChannelId, session.textChannelId);
+  }
   cleanupCurrentStream(session);
   session.queue = [];
   session.nowPlaying = null;
@@ -2016,8 +2398,11 @@ export function leaveGuildVoice(guildId: string): boolean {
 }
 
 export function destroyAllMusicSessions(): void {
+  for (const guildId of Array.from(pendingRejoinTimers.keys())) {
+    clearPendingRejoinTimer(guildId);
+  }
   for (const guildId of Array.from(sessions.keys())) {
-    leaveGuildVoice(guildId);
+    leaveGuildVoice(guildId, { manual: false });
   }
 }
 
@@ -2025,12 +2410,21 @@ export async function enqueueAndPlayTracks(
   guild: Guild,
   voiceChannel: VoiceBasedChannel,
   tracks: InternalTrack[],
-  options?: { textChannel?: TextBasedChannel | null; onLog?: MusicLogFn }
+  options?: {
+    textChannel?: TextBasedChannel | null;
+    invitedByUserId?: string | null;
+    mode247?: boolean;
+    onLog?: MusicLogFn;
+    onMode247Change?: (enabled: boolean, voiceChannelId: string, textChannelId: string | null) => void;
+  }
 ): Promise<{ session: GuildMusicSession; added: number; startedNow: boolean; playError: string | null }> {
   const session = await joinGuildVoiceChannel(guild, voiceChannel, {
     textChannelId: options?.textChannel?.id ?? undefined,
     textChannel: options?.textChannel ?? null,
+    invitedByUserId: options?.invitedByUserId,
+    mode247: options?.mode247,
     onLog: options?.onLog,
+    onMode247Change: options?.onMode247Change,
   });
 
   const remainingSlots = Math.max(0, MAX_QUEUE_LENGTH - session.queue.length);
@@ -2042,6 +2436,7 @@ export async function enqueueAndPlayTracks(
   session.suppressAutoplayOnce = false;
   session.queue.push(...toAdd);
   clearIdleTimer(session);
+  clearRetry247Timer(session);
 
   const shouldStart = !session.nowPlaying && session.state === 'idle';
   let playError: string | null = null;
@@ -2059,7 +2454,7 @@ export async function enqueueAndPlayTracks(
 
 export function controlMusic(
   guildId: string,
-  action: 'pause' | 'resume' | 'toggle' | 'skip' | 'stop' | 'shuffle' | 'loop' | 'autoplay' | 'volume' | 'remove',
+  action: 'pause' | 'resume' | 'toggle' | 'skip' | 'stop' | 'shuffle' | 'loop' | 'autoplay' | 'mode247' | 'volume' | 'remove',
   value?: string | number,
   index?: number
 ): { ok: boolean; message: string; snapshot: MusicGuildSnapshot } {
@@ -2096,6 +2491,7 @@ export function controlMusic(
     case 'skip': {
       const skipped = session.nowPlaying?.title ?? 'lagu';
       session.suppressAutoplayOnce = false;
+      clearRetry247Timer(session);
       if (session.loopMode === 'track') {
         session.loopMode = 'off';
       }
@@ -2116,10 +2512,17 @@ export function controlMusic(
       session.suppressAutoplayOnce = true;
       session.nowPlaying = null;
       session.state = 'idle';
+      clearRetry247Timer(session);
       cleanupCurrentStream(session);
       session.player.stop(true);
       scheduleIdleDisconnect(session);
-      return { ok: true, message: 'Pemutaran dihentikan & antrean dikosongkan.', snapshot: getMusicSnapshot(guildId) };
+      return {
+        ok: true,
+        message: session.mode247
+          ? 'Pemutaran dihentikan & antrean dikosongkan (bot tetap stay di voice karena Mode 24/7 aktif).'
+          : 'Pemutaran dihentikan & antrean dikosongkan.',
+        snapshot: getMusicSnapshot(guildId),
+      };
 
     case 'shuffle': {
       for (let i = session.queue.length - 1; i > 0; i--) {
@@ -2156,6 +2559,7 @@ export function controlMusic(
         session.autoplay = !session.autoplay;
       }
       session.suppressAutoplayOnce = false;
+      clearRetry247Timer(session);
       // If autoplay was just turned ON while idle, start a random/related song immediately!
       if (session.autoplay && !session.nowPlaying && session.state === 'idle' && session.queue.length === 0) {
         void playNextTrack(session);
@@ -2165,6 +2569,39 @@ export function controlMusic(
         message: session.autoplay
           ? 'Autoplay: **AKTIF** (bot otomatis memutar lagu random/terkait saat antrean habis).'
           : 'Autoplay: **MATI**.',
+        snapshot: getMusicSnapshot(guildId),
+      };
+    }
+
+    case 'mode247': {
+      const requested = typeof value === 'string' ? value.toLowerCase() : null;
+      if (requested === 'on' || requested === 'true' || requested === '1') {
+        session.mode247 = true;
+      } else if (requested === 'off' || requested === 'false' || requested === '0') {
+        session.mode247 = false;
+      } else {
+        session.mode247 = !session.mode247;
+      }
+      if (session.mode247) {
+        session.autoplay = true;
+        session.suppressAutoplayOnce = false;
+        clearIdleTimer(session);
+        session.onMode247Change?.(true, session.voiceChannelId, session.textChannelId);
+        if (!session.nowPlaying && session.state === 'idle' && session.queue.length === 0) {
+          void playNextTrack(session);
+        }
+      } else {
+        clearRetry247Timer(session);
+        session.onMode247Change?.(false, session.voiceChannelId, session.textChannelId);
+        if (!session.nowPlaying && session.state === 'idle' && session.queue.length === 0) {
+          scheduleIdleDisconnect(session);
+        }
+      }
+      return {
+        ok: true,
+        message: session.mode247
+          ? 'Mode 24/7: **AKTIF** (bot terus memutar lagu 24 jam nonstop & tidak ikut keluar walau pengundang keluar dari voice).'
+          : 'Mode 24/7: **MATI** (bot akan otomatis keluar jika idle 5 menit).',
         snapshot: getMusicSnapshot(guildId),
       };
     }
@@ -2205,6 +2642,8 @@ export function getMusicSnapshot(guildId: string): MusicGuildSnapshot {
       volume: 85,
       loopMode: 'off',
       autoplay: true,
+      mode247: false,
+      invitedByUserId: null,
       nowPlaying: null,
       queue: [],
       lastError: null,
@@ -2219,6 +2658,8 @@ export function getMusicSnapshot(guildId: string): MusicGuildSnapshot {
     volume: session.volume,
     loopMode: session.loopMode,
     autoplay: session.autoplay,
+    mode247: session.mode247,
+    invitedByUserId: session.invitedByUserId,
     nowPlaying: session.nowPlaying
       ? {
           id: session.nowPlaying.id,
@@ -2245,6 +2686,16 @@ export function getMusicSnapshot(guildId: string): MusicGuildSnapshot {
     })),
     lastError: session.lastError,
   };
+}
+
+export function getAllMusicSnapshots(): MusicGuildSnapshot[] {
+  const out: MusicGuildSnapshot[] = [];
+  for (const [guildId, session] of sessions.entries()) {
+    if (!session.destroyed) {
+      out.push(getMusicSnapshot(guildId));
+    }
+  }
+  return out;
 }
 
 export function isVoiceChannelValid(channel: unknown): channel is VoiceBasedChannel {
@@ -2289,6 +2740,7 @@ export function buildNowPlayingEmbed(snapshot: MusicGuildSnapshot): EmbedBuilder
       { name: 'Volume', value: `${snapshot.volume}%`, inline: true },
       { name: 'Loop', value: loopText, inline: true },
       { name: 'Autoplay', value: snapshot.autoplay ? 'ON' : 'OFF', inline: true },
+      { name: 'Mode 24/7', value: snapshot.mode247 ? 'ON' : 'OFF', inline: true },
       { name: 'Antrean', value: `${snapshot.queue.length} lagu`, inline: true },
       { name: 'Diminta oleh', value: track.requestedBy, inline: true }
     );
@@ -2331,6 +2783,10 @@ export function buildMusicControlRows(snapshot: MusicGuildSnapshot): ActionRowBu
       .setCustomId('music:autoplay')
       .setLabel(snapshot.autoplay ? 'Autoplay: ON' : 'Autoplay: OFF')
       .setStyle(snapshot.autoplay ? ButtonStyle.Success : ButtonStyle.Secondary),
+    new ButtonBuilder()
+      .setCustomId('music:247')
+      .setLabel(snapshot.mode247 ? '24/7: ON' : '24/7: OFF')
+      .setStyle(snapshot.mode247 ? ButtonStyle.Success : ButtonStyle.Secondary),
     new ButtonBuilder()
       .setCustomId('music:shuffle')
       .setLabel('Shuffle')

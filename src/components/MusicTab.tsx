@@ -23,30 +23,41 @@ interface MusicTabProps {
 
 export function MusicTab({ status, prefix }: MusicTabProps) {
   const [music, setMusic] = useState<MusicGuildSnapshot | null>(null);
+  const [manualGuildId, setManualGuildId] = useState<string>('');
   const [selectedVoiceId, setSelectedVoiceId] = useState('');
   const [query, setQuery] = useState('');
   const [volumeDraft, setVolumeDraft] = useState(80);
   const [busy, setBusy] = useState(false);
   const [feedback, setFeedback] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
 
-  const primaryGuild =
-    status.guilds.find((g) => g.id === status.primaryGuildId) ?? status.guilds[0] ?? null;
-  const voiceChannels = primaryGuild?.channels.filter((c) => c.type === 'voice') ?? [];
+  const effectiveGuildId = manualGuildId || music?.guildId || status.primaryGuildId || status.guilds[0]?.id || '';
+  const selectedGuild =
+    status.guilds.find((g) => g.id === effectiveGuildId) ??
+    status.guilds.find((g) => g.id === status.primaryGuildId) ??
+    status.guilds[0] ??
+    null;
+  const voiceChannels = selectedGuild?.channels.filter((c) => c.type === 'voice') ?? [];
+  const activeGuilds = music?.activeGuilds ?? [];
+  const otherActiveGuild = activeGuilds.find((g) => g.guildId !== effectiveGuildId) ?? null;
 
-  const fetchMusicStatus = useCallback(async () => {
+  const fetchMusicStatus = useCallback(async (overrideGuildId?: string) => {
     try {
-      const res = await fetch('/api/bot/music/status');
+      const targetId = overrideGuildId !== undefined ? overrideGuildId : manualGuildId;
+      const url = targetId
+        ? `/api/bot/music/status?guildId=${encodeURIComponent(targetId)}`
+        : '/api/bot/music/status';
+      const res = await fetch(url);
       if (!res.ok) return;
       const snap = (await res.json()) as MusicGuildSnapshot;
       setMusic(snap);
       setVolumeDraft(snap.volume);
-      if (snap.voiceChannelId) {
-        setSelectedVoiceId((prev) => prev || snap.voiceChannelId || '');
+      if (snap.connected && snap.voiceChannelId && (!manualGuildId || manualGuildId === snap.guildId)) {
+        setSelectedVoiceId(snap.voiceChannelId);
       }
     } catch {
       // Ignore transient poll error
     }
-  }, []);
+  }, [manualGuildId]);
 
   useEffect(() => {
     void fetchMusicStatus();
@@ -57,10 +68,25 @@ export function MusicTab({ status, prefix }: MusicTabProps) {
   }, [fetchMusicStatus]);
 
   useEffect(() => {
-    if (!selectedVoiceId && voiceChannels.length > 0) {
-      setSelectedVoiceId(voiceChannels[0].id);
+    const validIds = new Set(voiceChannels.map((c) => c.id));
+    if (voiceChannels.length === 0) {
+      if (selectedVoiceId) setSelectedVoiceId('');
+      return;
     }
-  }, [selectedVoiceId, voiceChannels]);
+    if (!selectedVoiceId || !validIds.has(selectedVoiceId)) {
+      if (music?.connected && music.guildId === selectedGuild?.id && music.voiceChannelId && validIds.has(music.voiceChannelId)) {
+        setSelectedVoiceId(music.voiceChannelId);
+      } else {
+        setSelectedVoiceId(voiceChannels[0].id);
+      }
+    }
+  }, [selectedVoiceId, voiceChannels, music?.connected, music?.guildId, music?.voiceChannelId, selectedGuild?.id]);
+
+  function handleSelectGuild(nextGuildId: string) {
+    setManualGuildId(nextGuildId);
+    setSelectedVoiceId('');
+    void fetchMusicStatus(nextGuildId);
+  }
 
   async function handleJoin() {
     if (!selectedVoiceId) {
@@ -73,7 +99,7 @@ export function MusicTab({ status, prefix }: MusicTabProps) {
       const res = await fetch('/api/bot/music/join', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ channelId: selectedVoiceId }),
+        body: JSON.stringify({ guildId: selectedGuild?.id || effectiveGuildId || undefined, channelId: selectedVoiceId }),
       });
       const data = await res.json();
       if (!res.ok) {
@@ -93,7 +119,11 @@ export function MusicTab({ status, prefix }: MusicTabProps) {
     setBusy(true);
     setFeedback(null);
     try {
-      const res = await fetch('/api/bot/music/leave', { method: 'POST' });
+      const res = await fetch('/api/bot/music/leave', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ guildId: music?.guildId || effectiveGuildId || undefined }),
+      });
       const data = await res.json();
       if (res.ok) {
         setMusic(data.snapshot);
@@ -118,7 +148,7 @@ export function MusicTab({ status, prefix }: MusicTabProps) {
       const res = await fetch('/api/bot/music/test-tone', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ channelId: targetId }),
+        body: JSON.stringify({ guildId: selectedGuild?.id || effectiveGuildId || undefined, channelId: targetId }),
       });
       const data = await res.json();
       if (!res.ok) {
@@ -144,6 +174,7 @@ export function MusicTab({ status, prefix }: MusicTabProps) {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
+          guildId: selectedGuild?.id || effectiveGuildId || undefined,
           query: query.trim(),
           channelId: selectedVoiceId || music?.voiceChannelId || undefined,
         }),
@@ -164,8 +195,8 @@ export function MusicTab({ status, prefix }: MusicTabProps) {
   }
 
   async function sendControl(
-    action: 'toggle' | 'skip' | 'stop' | 'shuffle' | 'loop' | 'autoplay' | 'volume' | 'remove',
-    extra?: { value?: number | string; index?: number }
+    action: 'toggle' | 'skip' | 'stop' | 'shuffle' | 'loop' | 'autoplay' | 'mode247' | 'volume' | 'remove',
+    extra?: { value?: number | string; index?: number; channelId?: string }
   ) {
     setBusy(true);
     setFeedback(null);
@@ -173,7 +204,11 @@ export function MusicTab({ status, prefix }: MusicTabProps) {
       const res = await fetch('/api/bot/music/control', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ action, ...extra }),
+        body: JSON.stringify({
+          guildId: selectedGuild?.id || music?.guildId || effectiveGuildId || undefined,
+          action,
+          ...extra,
+        }),
       });
       const data = await res.json();
       if (!res.ok) {
@@ -225,12 +260,53 @@ export function MusicTab({ status, prefix }: MusicTabProps) {
           <div className="text-xs font-medium text-slate-300">
             Status:{' '}
             <span className={music?.connected ? 'text-emerald-400' : 'text-slate-400'}>
-              {music?.connected ? `Terhubung di #${music.voiceChannelName}` : 'Belum terhubung'}
+              {music?.connected
+                ? `Terhubung di #${music.voiceChannelName}${music.guildName ? ` • ${music.guildName}` : selectedGuild ? ` • ${selectedGuild.name}` : ''}`
+                : otherActiveGuild
+                  ? `Aktif di ${otherActiveGuild.guildName} (#${otherActiveGuild.voiceChannelName})`
+                  : 'Belum terhubung'}
             </span>
           </div>
         </div>
 
+        {otherActiveGuild && !music?.connected && (
+          <div className="mt-3 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-emerald-500/30 bg-emerald-500/10 px-3.5 py-2 text-xs text-emerald-200">
+            <span>
+              Bot terdeteksi aktif di voice <strong>#{otherActiveGuild.voiceChannelName}</strong> di server{' '}
+              <strong>{otherActiveGuild.guildName}</strong>.
+            </span>
+            <button
+              type="button"
+              onClick={() => handleSelectGuild('')}
+              className="rounded-md bg-emerald-600/30 px-2.5 py-1 font-semibold text-emerald-100 hover:bg-emerald-600/50"
+            >
+              Pindah ke Server Ini
+            </button>
+          </div>
+        )}
+
         <div className="mt-5 flex flex-col gap-3 sm:flex-row">
+          {status.guilds.length > 0 && (
+            <select
+              value={manualGuildId}
+              onChange={(e) => handleSelectGuild(e.target.value)}
+              aria-label="Pilih server Discord"
+              className="rounded-lg border border-slate-800 bg-slate-950 px-3 py-2.5 text-sm text-slate-100 focus:border-indigo-500 focus:outline-none sm:max-w-[230px]"
+            >
+              <option value="">
+                Auto{music?.guildName ? `: ${music.guildName}` : ''}
+              </option>
+              {status.guilds.map((g) => {
+                const active = activeGuilds.find((a) => a.guildId === g.id);
+                return (
+                  <option key={g.id} value={g.id}>
+                    {active ? `🟢 ${g.name} (#${active.voiceChannelName})` : g.name}
+                  </option>
+                );
+              })}
+            </select>
+          )}
+
           <select
             value={selectedVoiceId}
             onChange={(e) => setSelectedVoiceId(e.target.value)}
@@ -290,6 +366,25 @@ export function MusicTab({ status, prefix }: MusicTabProps) {
             <Radio className="h-4 w-4" />
             Autoplay: {music?.autoplay ? 'ON' : 'OFF'}
           </button>
+
+          <button
+            type="button"
+            disabled={busy || !status.connected || (!music?.connected && !selectedVoiceId)}
+            onClick={() =>
+              void sendControl('mode247', {
+                value: music?.connected ? (music.mode247 ? 'off' : 'on') : 'on',
+                channelId: selectedVoiceId || music?.voiceChannelId || undefined,
+              })
+            }
+            className={`inline-flex items-center justify-center gap-2 rounded-lg border px-4 py-2.5 text-sm font-semibold disabled:opacity-50 ${
+              music?.mode247
+                ? 'border-indigo-500/50 bg-indigo-500/20 text-indigo-200 hover:bg-indigo-500/30'
+                : 'border-slate-700 bg-slate-800 text-slate-300 hover:bg-slate-700'
+            }`}
+          >
+            <Repeat className="h-4 w-4" />
+            24/7: {music?.mode247 ? 'ON' : 'OFF'}
+          </button>
         </div>
 
         <form onSubmit={(e) => void handlePlay(e)} className="mt-4 flex flex-col gap-3 sm:flex-row">
@@ -325,10 +420,11 @@ export function MusicTab({ status, prefix }: MusicTabProps) {
           <code className="font-mono text-indigo-300">/play</code>,{' '}
           <code className="font-mono text-indigo-300">/skip</code>,{' '}
           <code className="font-mono text-indigo-300">/autoplay</code>,{' '}
+          <code className="font-mono text-indigo-300">/247</code>,{' '}
           <code className="font-mono text-indigo-300">/queue</code>,{' '}
           <code className="font-mono text-indigo-300">/leave</code> — juga bisa pakai{' '}
-          <code className="font-mono text-indigo-300">m!p &lt;link YouTube/Mix&gt;</code> (boleh baris baru) atau{' '}
-          <code className="font-mono text-indigo-300">{prefix}play</code>.
+          <code className="font-mono text-indigo-300">m!p &lt;link YouTube/Mix&gt;</code> atau{' '}
+          <code className="font-mono text-indigo-300">{prefix}247 on</code>. Mode 24/7 memastikan bot tetap memutar musik nonstop &amp; tidak ikut keluar saat pengundang meninggalkan voice channel.
         </p>
       </section>
 
@@ -417,6 +513,18 @@ export function MusicTab({ status, prefix }: MusicTabProps) {
                   }`}
                 >
                   <Radio className="h-3.5 w-3.5" /> Autoplay: {music.autoplay ? 'ON' : 'OFF'}
+                </button>
+                <button
+                  type="button"
+                  disabled={busy}
+                  onClick={() => void sendControl('mode247')}
+                  className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-2 text-xs font-medium disabled:opacity-50 ${
+                    music.mode247
+                      ? 'border border-indigo-500/40 bg-indigo-500/20 text-indigo-200'
+                      : 'bg-slate-800 text-slate-200 hover:bg-slate-700'
+                  }`}
+                >
+                  <Repeat className="h-3.5 w-3.5" /> 24/7: {music.mode247 ? 'ON' : 'OFF'}
                 </button>
                 <button
                   type="button"

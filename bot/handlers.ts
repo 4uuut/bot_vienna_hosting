@@ -526,6 +526,9 @@ const MUSIC_PREFIX_TRIGGERS = new Set([
   'shuffle',
   'autoplay',
   'ap',
+  '247',
+  '24/7',
+  'stay',
 ]);
 
 export function parseMusicPrefixCommand(
@@ -2221,6 +2224,13 @@ export async function handleMessageCreate(
       message.member ?? (await message.guild.members.fetch(message.author.id).catch(() => null));
     const userVoiceChannel = guildMemberForVoice?.voice?.channel ?? null;
 
+    const makeOnMode247Change = (gId: string) => (enabled: boolean, voiceChannelId: string, textChannelId: string | null) => {
+      const target = ensureGuildData(store, gId);
+      target.music247 = { enabled, voiceChannelId, textChannelId };
+      saveStore(store);
+    };
+    const savedMode247 = ensureGuildData(store, message.guild.id).music247?.enabled ?? true;
+
     if (trigger === 'join') {
       if (!userVoiceChannel || !isVoiceChannelValid(userVoiceChannel)) {
         await message.reply('Masuk ke voice channel dulu ya sebelum memakai perintah join.').catch(() => undefined);
@@ -2230,9 +2240,16 @@ export async function handleMessageCreate(
         await joinGuildVoiceChannel(message.guild, userVoiceChannel, {
           textChannelId: message.channelId,
           textChannel: message.channel,
+          invitedByUserId: message.author.id,
+          mode247: savedMode247,
           onLog: (s, d) => ctx.pushLog('music', s, d),
+          onMode247Change: makeOnMode247Change(message.guild.id),
         });
-        await message.reply(`🎧 Berhasil bergabung ke <#${userVoiceChannel.id}>.`).catch(() => undefined);
+        await message
+          .reply(
+            `🎧 Berhasil bergabung ke <#${userVoiceChannel.id}>${savedMode247 ? ' (**Mode 24/7 aktif** — bot tidak ikut keluar walau pengundang keluar).' : '.'}`
+          )
+          .catch(() => undefined);
       } catch (err) {
         const msg = err instanceof Error ? err.message : 'Gagal masuk ke voice channel.';
         await message.reply(`❌ ${msg}`).catch(() => undefined);
@@ -2241,7 +2258,12 @@ export async function handleMessageCreate(
     }
 
     if (trigger === 'leave' || trigger === 'dc' || trigger === 'disconnect') {
-      const left = leaveGuildVoice(message.guild.id);
+      const left = leaveGuildVoice(message.guild.id, { manual: true });
+      const target = ensureGuildData(store, message.guild.id);
+      if (target.music247) {
+        target.music247.enabled = false;
+        saveStore(store);
+      }
       await message
         .reply(left ? '👋 Bot keluar dari voice channel & pemutaran dihentikan.' : 'Bot sedang tidak di voice channel.')
         .catch(() => undefined);
@@ -2269,7 +2291,13 @@ export async function handleMessageCreate(
           message.guild,
           userVoiceChannel,
           tracks,
-          { textChannel: message.channel, onLog: (s, d) => ctx.pushLog('music', s, d) }
+          {
+            textChannel: message.channel,
+            invitedByUserId: message.author.id,
+            mode247: savedMode247,
+            onLog: (s, d) => ctx.pushLog('music', s, d),
+            onMode247Change: makeOnMode247Change(message.guild.id),
+          }
         );
         if (playError) {
           await message.reply(`❌ Gagal memutar lagu: ${playError}`).catch(() => undefined);
@@ -2353,6 +2381,38 @@ export async function handleMessageCreate(
         'autoplay',
         mode === 'on' || mode === 'off' ? mode : undefined
       );
+      await message.reply(r.message).catch(() => undefined);
+      return;
+    }
+    if (trigger === '247' || trigger === '24/7' || trigger === 'stay') {
+      const mode = musicArg.toLowerCase();
+      const normalized = mode === 'on' || mode === 'off' ? mode : undefined;
+      const snap = getMusicSnapshot(message.guild.id);
+      if (!snap.connected && normalized !== 'off') {
+        if (!userVoiceChannel || !isVoiceChannelValid(userVoiceChannel)) {
+          await message.reply('Masuk ke voice channel dulu ya sebelum mengaktifkan Mode 24/7.').catch(() => undefined);
+          return;
+        }
+        try {
+          await joinGuildVoiceChannel(message.guild, userVoiceChannel, {
+            textChannelId: message.channelId,
+            textChannel: message.channel,
+            invitedByUserId: message.author.id,
+            mode247: true,
+            autoStart247: true,
+            onLog: (s, d) => ctx.pushLog('music', s, d),
+            onMode247Change: makeOnMode247Change(message.guild.id),
+          });
+          await message
+            .reply(`🎧 Mode 24/7: **AKTIF** di <#${userVoiceChannel.id}> (memutar musik otomatis 24 jam nonstop & tidak ikut keluar saat pengundang keluar).`)
+            .catch(() => undefined);
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : 'Gagal mengaktifkan Mode 24/7.';
+          await message.reply(`❌ ${msg}`).catch(() => undefined);
+        }
+        return;
+      }
+      const r = controlMusic(message.guild.id, 'mode247', normalized);
       await message.reply(r.message).catch(() => undefined);
       return;
     }
@@ -2507,7 +2567,7 @@ export async function handleSlashCommand(
         { name: 'Utilitas', value: '`/ping`, `/help`, `/serverinfo`, `/userinfo`, `/poll`, `/say`' },
         { name: 'Panel & Setup', value: '`/set welcome`, `/set ticket`, `/set verify`, `/set order`, `/panel verif`, `/reset verif`, `/inviter`' },
         { name: 'Store & Pengumuman', value: '`/pricelist`, `/announcement`, `/edit-pesan`, `/qrist`, `/acc payment`' },
-        { name: 'Musik & Voice', value: '`/join`, `/leave`, `/play`, `/pause`, `/resume`, `/skip`, `/stop`, `/queue`, `/nowplaying`, `/volume`, `/loop`, `/shuffle`, `/autoplay` (bisa juga pakai `m!p <link>`)' },
+        { name: 'Musik & Voice', value: '`/join`, `/leave`, `/play`, `/pause`, `/resume`, `/skip`, `/stop`, `/queue`, `/nowplaying`, `/volume`, `/loop`, `/shuffle`, `/autoplay`, `/247` (bisa juga pakai `m!p <link>` atau `!247 on`)' },
         { name: 'Moderasi & AutoMod', value: '`/warn`, `/warnings`, `/clear-warnings`, `/timeout`, `/untimeout`, `/kick`, `/ban`, `/unban`, `/modlogs`, `/case`, `/set-modlog`, `/set-modrole`, `/mod-config`, `/set-punishment`, `/hapus chat`' }
       );
     await interaction.reply({ embeds: [embed], flags: MessageFlags.Ephemeral });
@@ -3491,7 +3551,8 @@ export async function handleSlashCommand(
     interaction.commandName === 'volume' ||
     interaction.commandName === 'loop' ||
     interaction.commandName === 'shuffle' ||
-    interaction.commandName === 'autoplay'
+    interaction.commandName === 'autoplay' ||
+    interaction.commandName === '247'
   ) {
     const resolveMemberVoiceChannel = async () => {
       const m = member && 'voice' in member
@@ -3500,6 +3561,12 @@ export async function handleSlashCommand(
       const vc = m?.voice?.channel ?? null;
       return vc && isVoiceChannelValid(vc) ? vc : null;
     };
+    const onMode247Change = (enabled: boolean, voiceChannelId: string, textChannelId: string | null) => {
+      const target = ensureGuildData(store, guild.id);
+      target.music247 = { enabled, voiceChannelId, textChannelId };
+      saveStore(store);
+    };
+    const savedMode247 = ensureGuildData(store, guild.id).music247?.enabled ?? true;
 
     if (interaction.commandName === 'join') {
       const chosen = interaction.options.getChannel('channel');
@@ -3519,9 +3586,14 @@ export async function handleSlashCommand(
         await joinGuildVoiceChannel(guild, targetVc, {
           textChannelId: interaction.channelId,
           textChannel: interaction.channel,
+          invitedByUserId: interaction.user.id,
+          mode247: savedMode247,
           onLog: (s, d) => ctx.pushLog('music', s, d),
+          onMode247Change,
         });
-        await interaction.editReply(`🎧 Berhasil masuk ke voice channel <#${targetVc.id}>! Gunakan \`/play <link/judul>\` untuk memutar lagu.`);
+        await interaction.editReply(
+          `🎧 Berhasil masuk ke voice channel <#${targetVc.id}>!${savedMode247 ? ' **Mode 24/7 aktif** (tidak ikut keluar saat pengundang keluar).' : ''} Gunakan \`/play <link/judul>\` atau \`/247 on\` untuk mulai memutar lagu.`
+        );
       } catch (err) {
         const msg = err instanceof Error ? err.message : 'Gagal masuk ke voice channel.';
         await interaction.editReply(`❌ ${msg}`);
@@ -3530,7 +3602,12 @@ export async function handleSlashCommand(
     }
 
     if (interaction.commandName === 'leave') {
-      const left = leaveGuildVoice(guild.id);
+      const left = leaveGuildVoice(guild.id, { manual: true });
+      const target = ensureGuildData(store, guild.id);
+      if (target.music247) {
+        target.music247.enabled = false;
+        saveStore(store);
+      }
       if (left) ctx.pushLog('music', `/leave oleh ${interaction.user.tag}`, guild.name);
       await interaction.reply(
         left
@@ -3564,7 +3641,10 @@ export async function handleSlashCommand(
         const tracks = await resolveMusicTracks(query, `<@${interaction.user.id}>`);
         const { session, added, startedNow, playError } = await enqueueAndPlayTracks(guild, targetVc, tracks, {
           textChannel: interaction.channel,
+          invitedByUserId: interaction.user.id,
+          mode247: savedMode247,
           onLog: (s, d) => ctx.pushLog('music', s, d),
+          onMode247Change,
         });
         if (playError) {
           await interaction.editReply(`❌ Gagal memutar lagu: ${playError}`);
@@ -3623,6 +3703,43 @@ export async function handleSlashCommand(
       return;
     }
 
+    if (interaction.commandName === '247') {
+      const mode = interaction.options.getString('mode') ?? undefined;
+      const snap = getMusicSnapshot(guild.id);
+      if (!snap.connected && mode !== 'off') {
+        const targetVc = await resolveMemberVoiceChannel();
+        if (!targetVc) {
+          await interaction.reply({
+            content: 'Masuk ke voice channel dulu ya sebelum mengaktifkan `/247`.',
+            flags: MessageFlags.Ephemeral,
+          });
+          return;
+        }
+        await interaction.deferReply();
+        try {
+          await joinGuildVoiceChannel(guild, targetVc, {
+            textChannelId: interaction.channelId,
+            textChannel: interaction.channel,
+            invitedByUserId: interaction.user.id,
+            mode247: true,
+            autoStart247: true,
+            onLog: (s, d) => ctx.pushLog('music', s, d),
+            onMode247Change,
+          });
+          await interaction.editReply(
+            `🎧 Mode 24/7: **AKTIF** di <#${targetVc.id}>! Bot otomatis memutar musik 24 jam nonstop & tidak ikut keluar walau pengundang keluar.`
+          );
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : 'Gagal mengaktifkan Mode 24/7.';
+          await interaction.editReply(`❌ ${msg}`);
+        }
+        return;
+      }
+      const r = controlMusic(guild.id, 'mode247', mode);
+      await interaction.reply({ content: r.message, flags: r.ok ? undefined : MessageFlags.Ephemeral });
+      return;
+    }
+
     const actionMap: Record<string, 'pause' | 'resume' | 'skip' | 'stop' | 'shuffle'> = {
       pause: 'pause',
       resume: 'resume',
@@ -3658,7 +3775,12 @@ export async function handleButton(
   if (interaction.customId.startsWith('music:')) {
     const action = interaction.customId.slice('music:'.length);
     if (action === 'leave') {
-      leaveGuildVoice(guild.id);
+      leaveGuildVoice(guild.id, { manual: true });
+      const target = ensureGuildData(store, guild.id);
+      if (target.music247) {
+        target.music247.enabled = false;
+        saveStore(store);
+      }
       ctx.pushLog('music', `Tombol Leave ditekan oleh ${interaction.user.tag}`, guild.name);
       await interaction.update({
         content: '👋 Bot keluar dari voice channel.',
@@ -3667,8 +3789,18 @@ export async function handleButton(
       });
       return;
     }
-    if (action === 'toggle' || action === 'skip' || action === 'loop' || action === 'stop' || action === 'autoplay' || action === 'shuffle') {
-      const r = controlMusic(guild.id, action);
+    if (
+      action === 'toggle' ||
+      action === 'skip' ||
+      action === 'loop' ||
+      action === 'stop' ||
+      action === 'autoplay' ||
+      action === 'mode247' ||
+      action === '247' ||
+      action === 'shuffle'
+    ) {
+      const normalizedAction = action === '247' ? 'mode247' : action;
+      const r = controlMusic(guild.id, normalizedAction);
       if (!r.ok) {
         await interaction.reply({ content: r.message, flags: MessageFlags.Ephemeral });
         return;

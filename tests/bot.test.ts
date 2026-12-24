@@ -56,9 +56,13 @@ import {
   controlMusic,
   detectMusicQueryKind,
   formatSeconds,
+  getAllMusicSnapshots,
   getMusicSnapshot,
+  handleVoiceStateUpdate,
+  isAutoplayCandidatePlayable,
   isFullLengthSoundCloudTrack,
   isShortPreviewTitle,
+  markTrackUnplayable,
   parseSpotifyEmbedHtml,
   scoreTrackCandidate,
 } from '../bot/music.ts';
@@ -2848,6 +2852,131 @@ test('AutoMod blocks phishing, malware, porn links/media, image spam, and suppor
   assert.match(gData.modCases[0].reason, /dlscord-nitro\[\.\]com/);
 });
 
+test('24/7 music mode registers /247, renders 24/7 controls, and never follows inviter out on voice leave', () => {
+  const names = buildViennaSlashCommands().map((c) => c.name);
+  assert.ok(names.includes('247'), 'Missing /247 slash command');
 
+  assert.deepEqual(parseMusicPrefixCommand('!247 on', '!'), {
+    prefixUsed: '!',
+    trigger: '247',
+    arg: 'on',
+  });
+  assert.deepEqual(parseMusicPrefixCommand('m!24/7', '!'), {
+    prefixUsed: 'm!',
+    trigger: '24/7',
+    arg: '',
+  });
+  assert.deepEqual(parseMusicPrefixCommand('!stay off', '!'), {
+    prefixUsed: '!',
+    trigger: 'stay',
+    arg: 'off',
+  });
 
+  const snap = getMusicSnapshot('non-existent-247-guild');
+  assert.equal(snap.mode247, false);
+  assert.equal(controlMusic('non-existent-247-guild', 'mode247', 'on').ok, false);
 
+  const activeSnap = {
+    ...snap,
+    connected: true,
+    voiceChannelId: 'vc-1',
+    voiceChannelName: 'Lounge 24/7',
+    mode247: true,
+    nowPlaying: {
+      id: 'trk-1',
+      title: 'Chill Song',
+      artist: 'Artist',
+      url: 'https://youtube.com/watch?v=abc',
+      source: 'youtube' as const,
+      durationSec: 210,
+      durationFormatted: '3:30',
+      thumbnailUrl: null,
+      requestedBy: '<@u-1>',
+    },
+  };
+  const embedJson = buildNowPlayingEmbed(activeSnap).toJSON();
+  assert.ok(
+    embedJson.fields?.some((f) => f.name === 'Mode 24/7' && f.value === 'ON'),
+    'Embed should show Mode 24/7 ON field'
+  );
+  const rows = buildMusicControlRows(activeSnap);
+  assert.match(JSON.stringify(rows[1].toJSON()), /music:247/);
+  assert.match(JSON.stringify(rows[1].toJSON()), /24\/7: ON/);
+
+  const vsResult = handleVoiceStateUpdate(
+    'bot-1',
+    { id: 'inviter-1', channelId: 'vc-1', guild: { id: 'non-existent-247-guild' } },
+    { id: 'inviter-1', channelId: null, guild: { id: 'non-existent-247-guild' } }
+  );
+  assert.equal(vsResult, 'no_session');
+  assert.ok(Array.isArray(getAllMusicSnapshots()));
+});
+
+test('autoplay filter rejects unplayable, unavailable, short preview, duplicate, and cached-failed tracks', () => {
+  const validTrack = {
+    title: 'Nadin Amizah - Bertaut',
+    url: 'https://soundcloud.com/nadin-amizah/bertaut',
+    durationSec: 245,
+  };
+  assert.equal(isAutoplayCandidatePlayable(validTrack, new Set(), new Set()), true);
+
+  // Reject unsafe URLs / non-HTTPS
+  assert.equal(
+    isAutoplayCandidatePlayable(
+      { ...validTrack, url: 'http://localhost:3000/stream.mp3' },
+      new Set(),
+      new Set()
+    ),
+    false
+  );
+  assert.equal(
+    isAutoplayCandidatePlayable(
+      { ...validTrack, url: 'javascript:alert(1)' },
+      new Set(),
+      new Set()
+    ),
+    false
+  );
+
+  // Reject deleted, private, unavailable titles
+  for (const badTitle of [
+    '[Deleted Video]',
+    'Private video',
+    'Video Unavailable in your country',
+    'Track Removed by Copyright',
+  ]) {
+    assert.equal(
+      isAutoplayCandidatePlayable({ ...validTrack, title: badTitle }, new Set(), new Set()),
+      false,
+      `Expected title to be rejected: ${badTitle}`
+    );
+  }
+
+  // Reject short previews / snippets / out-of-range durations
+  assert.equal(
+    isAutoplayCandidatePlayable({ ...validTrack, title: 'Lagu Baru (1 menit preview)' }, new Set(), new Set()),
+    false
+  );
+  assert.equal(
+    isAutoplayCandidatePlayable({ ...validTrack, durationSec: 30 }, new Set(), new Set()),
+    false
+  );
+  assert.equal(
+    isAutoplayCandidatePlayable({ ...validTrack, durationSec: 16 * 60 }, new Set(), new Set()),
+    false
+  );
+
+  // Reject history duplicates by title key
+  const historyKeys = new Set(['title::nadin amizah - bertaut']);
+  assert.equal(isAutoplayCandidatePlayable(validTrack, historyKeys, new Set()), false);
+
+  // Reject tracks previously marked unplayable via live cache
+  const brokenTrack = {
+    title: 'Broken Audio Stream Test',
+    url: 'https://soundcloud.com/test/broken-audio-stream',
+    durationSec: 195,
+  };
+  assert.equal(isAutoplayCandidatePlayable(brokenTrack, new Set()), true);
+  markTrackUnplayable(brokenTrack);
+  assert.equal(isAutoplayCandidatePlayable(brokenTrack, new Set()), false);
+});
