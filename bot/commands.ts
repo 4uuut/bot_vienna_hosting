@@ -282,6 +282,9 @@ export function buildViennaSlashCommands() {
           .setRequired(true)
           .addChoices(
             { name: 'Anti-Spam (4 pesan / 5 detik)', value: 'antiSpam' },
+            { name: 'Anti-Phishing / Scam & Malware', value: 'antiPhishing' },
+            { name: 'Anti-Porn / NSFW Link & Image', value: 'antiPorn' },
+            { name: 'Anti-Image Spam (Flood Media)', value: 'antiImageSpam' },
             { name: 'Anti-Link (http/https/www)', value: 'antiLink' },
             { name: 'Mention Spam (5+ mention)', value: 'mentionSpam' },
             { name: 'Discord Invite Link', value: 'inviteFilter' }
@@ -300,6 +303,9 @@ export function buildViennaSlashCommands() {
           .setRequired(true)
           .addChoices(
             { name: 'Anti-Spam', value: 'antiSpam' },
+            { name: 'Anti-Phishing / Scam', value: 'antiPhishing' },
+            { name: 'Anti-Porn / NSFW Link & Image', value: 'antiPorn' },
+            { name: 'Anti-Image Spam', value: 'antiImageSpam' },
             { name: 'Anti-Link', value: 'antiLink' },
             { name: 'Mention Spam', value: 'mentionSpam' },
             { name: 'Discord Invite', value: 'inviteFilter' }
@@ -317,6 +323,11 @@ export function buildViennaSlashCommands() {
             { name: 'Ban', value: 'ban' }
           )
       )
+      .setDefaultMemberPermissions(PermissionFlagsBits.ManageGuild),
+
+    new SlashCommandBuilder()
+      .setName('server-scan')
+      .setDescription('Pindai otomatis struktur kategori, channel, dan role server ini')
       .setDefaultMemberPermissions(PermissionFlagsBits.ManageGuild),
 
     new SlashCommandBuilder()

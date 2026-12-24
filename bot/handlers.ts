@@ -39,6 +39,14 @@ import type {
 import { ensureGuildData, saveStore } from './store.ts';
 import type { PersistedStore } from './store.ts';
 import {
+  evaluateAutoModMessage,
+  resolveEscalatedPunishment,
+} from './automod.ts';
+import {
+  formatStructureSummary,
+  scanGuildStructure,
+} from './guildScanner.ts';
+import {
   buildMusicControlRows,
   buildNowPlayingEmbed,
   buildQueueEmbed,
@@ -291,9 +299,30 @@ function extractPricelistInfo(interaction: ButtonInteraction, gData: GuildVienna
   const parsedPrice = priceMatch ? Number.parseInt(priceMatch[1].replace(/[^\d]/g, ''), 10) : 0;
   const price = Number.isFinite(parsedPrice) && parsedPrice > 0 ? parsedPrice : 0;
 
-  const matchedProduct = name
-    ? gData.products.find((p) => p.name.trim().toLowerCase() === name.toLowerCase()) ?? null
-    : null;
+  const normalizeTokens = (value: string): string =>
+    value
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, ' ')
+      .trim()
+      .split(/\s+/)
+      .filter(Boolean)
+      .sort()
+      .join(' ');
+
+  const codeInText =
+    allText.match(/kode\s*(?:produk)?\s*[:`]\s*`?([a-z0-9_-]{2,24})`?/i)?.[1] ??
+    allText.match(/\[([a-z0-9_-]{2,24})\]/i)?.[1] ??
+    '';
+
+  const matchedProduct =
+    (codeInText
+      ? gData.products.find((p) => p.code.toUpperCase() === codeInText.toUpperCase())
+      : undefined) ??
+    (name
+      ? gData.products.find((p) => p.name.trim().toLowerCase() === name.toLowerCase()) ??
+        gData.products.find((p) => normalizeTokens(p.name) === normalizeTokens(name))
+      : undefined) ??
+    null;
 
   return {
     name: matchedProduct?.name ?? name,
@@ -627,6 +656,34 @@ export async function resolveSellerMember(
   return { userId: null, displayName: cleanDisplay };
 }
 
+export function getEffectiveSellerRef(
+  gData: GuildViennaData,
+  ticket?: ActiveTicket | null,
+  invoice?: QrisInvoice | null
+): { sellerUserId?: string; sellerName?: string } | undefined {
+  const fromTicketId = ticket?.sellerUserId?.trim();
+  const fromInvId = invoice?.sellerUserId?.trim();
+  if (fromTicketId || fromInvId) {
+    return {
+      sellerUserId: fromTicketId || fromInvId,
+      sellerName: ticket?.sellerName || invoice?.sellerName,
+    };
+  }
+  const prodId = invoice?.productId || ticket?.productId || '';
+  const codeFromName = invoice?.product?.match(/\[([A-Za-z0-9_-]{2,24})\]\s*$/)?.[1] ?? '';
+  const prodCode = (invoice?.productCode || ticket?.productCode || codeFromName).toUpperCase();
+  const prod =
+    (prodId ? gData.products.find((p) => p.id === prodId) : undefined) ??
+    (prodCode ? gData.products.find((p) => p.code.toUpperCase() === prodCode) : undefined);
+  if (prod?.sellerUserId || prod?.sellerName) {
+    return {
+      sellerUserId: prod.sellerUserId,
+      sellerName: prod.sellerName,
+    };
+  }
+  return undefined;
+}
+
 export function isTicketSellerOrAdmin(
   member: GuildMember | null,
   ticket: Pick<ActiveTicket, 'sellerUserId'> | undefined,
@@ -637,6 +694,112 @@ export function isTicketSellerOrAdmin(
     return true;
   }
   return false;
+}
+
+async function approveInvoicePayment(params: {
+  client: Client;
+  guild: Guild;
+  store: PersistedStore;
+  gData: GuildViennaData;
+  channel: { id: string; isTextBased: () => boolean; messages?: { fetch: (id: string) => Promise<{ edit: (payload: Record<string, unknown>) => Promise<unknown> }> } } | null;
+  inv: QrisInvoice;
+  approverId: string;
+  approverTag: string;
+  isSellerOnly: boolean;
+  ctx: RuntimeContext;
+}): Promise<{ content: string; closeRow: ActionRowBuilder<ButtonBuilder> }> {
+  const { client, guild, store, gData, channel, inv, approverId, approverTag, isSellerOnly, ctx } = params;
+  inv.status = 'paid';
+  inv.updatedAt = Date.now();
+  saveStore(store);
+
+  const closeRow = new ActionRowBuilder<ButtonBuilder>().addComponents(
+    new ButtonBuilder()
+      .setCustomId(`vienna_ticket_close:${inv.ticketCode}`)
+      .setLabel('Close Ticket')
+      .setEmoji('🔒')
+      .setStyle(ButtonStyle.Danger)
+  );
+
+  if (channel && channel.isTextBased() && channel.messages && typeof channel.messages.fetch === 'function') {
+    if (inv.invoiceMessageId) {
+      try {
+        const invMsg = await channel.messages.fetch(inv.invoiceMessageId);
+        const sellerLabel = formatSellerMentionOrName(inv.sellerName, inv.sellerUserId);
+        const paidCard = new ContainerBuilder()
+          .setAccentColor(0x16a34a)
+          .addTextDisplayComponents(new TextDisplayBuilder().setContent('## ୨୧ PAYMENT CONFIRMED'))
+          .addTextDisplayComponents(
+            new TextDisplayBuilder().setContent(
+              [
+                `**Barang:** ${inv.product}`,
+                ...(sellerLabel ? [`**Penanggung Jawab:** ${sellerLabel}`] : []),
+                `**Harga:** ${inv.amount > 0 ? formatRupiah(inv.amount) : 'Sesuai Order'}`,
+                '**Status:** Berhasil (ACC)',
+                `**Disetujui oleh:** <@${approverId}>`,
+                `**Referensi:** \`${inv.id}\``,
+              ].join('\n')
+            )
+          )
+          .addActionRowComponents(closeRow)
+          .addTextDisplayComponents(
+            new TextDisplayBuilder().setContent('-# Vienna Store • Transaction Verified')
+          );
+        await invMsg.edit({
+          components: [paidCard],
+          attachments: [],
+          flags: MessageFlags.IsComponentsV2,
+          allowedMentions: { parse: [] },
+        });
+      } catch {
+        // Ignore if original invoice message deleted
+      }
+    }
+
+    if (inv.reviewMessageId) {
+      try {
+        const revMsg = await channel.messages.fetch(inv.reviewMessageId);
+        const revEmbed = new EmbedBuilder()
+          .setColor(0x16a34a)
+          .setTitle(`Bukti Disetujui • #${inv.ticketCode}`)
+          .setDescription(`Disetujui oleh <@${approverId}>`)
+          .setTimestamp(inv.updatedAt);
+        if (inv.proofUrl) revEmbed.setThumbnail(inv.proofUrl);
+        await revMsg.edit({ embeds: [revEmbed], components: [closeRow] });
+      } catch {
+        // Ignore
+      }
+    }
+  }
+
+  const buyerId = inv.buyerId ?? inv.submittedById;
+  const logChannelId = gData.ticket.purchaseLogChannelId || (process.env.PURCHASE_LOG_CHANNEL_ID ?? '').trim();
+  if (logChannelId) {
+    await sendPurchaseLogMessage({
+      client,
+      guild,
+      store,
+      gData,
+      channelId: logChannelId,
+      ticketCode: inv.ticketCode,
+      buyerId,
+      product: inv.product,
+      amount: inv.amount,
+      timestamp: inv.updatedAt,
+    }).catch(() => undefined);
+  }
+
+  const roleLabel = isSellerOnly ? 'Penanggung Jawab' : 'Admin';
+  ctx.pushLog(
+    'payment',
+    `Pembayaran disetujui (#${inv.ticketCode}) oleh ${roleLabel}`,
+    `${approverTag} · ${inv.product} · ${formatRupiah(inv.amount)}`
+  );
+
+  return {
+    content: `✅ Produk / Pembayaran Berhasil di-ACC!\n\nTerima kasih telah berbelanja di Aurevien Empire ♡\n\nPesanan **${inv.product}** (#${inv.ticketCode}) telah dikonfirmasi oleh <@${approverId}> (**${roleLabel}**). Silakan tekan **Close Ticket** jika pesanan sudah selesai.`,
+    closeRow,
+  };
 }
 
 export function buildManualProductCardPayload(params: {
@@ -795,8 +958,13 @@ function buildPurchaseWelcomeCard(params: {
         .setEmoji('💳')
         .setStyle(ButtonStyle.Primary),
       new ButtonBuilder()
+        .setCustomId(`vienna_qris_acc:${invoiceId}`)
+        .setLabel('ACC Produk')
+        .setEmoji('✅')
+        .setStyle(ButtonStyle.Success),
+      new ButtonBuilder()
         .setCustomId(`vienna_ticket_close:${ticketCode}`)
-        .setLabel(sellerUserId ? 'Close Ticket' : 'Close Ticket (Admin)')
+        .setLabel(sellerUserId ? 'Close Ticket' : 'Close Ticket (PJ/Admin)')
         .setEmoji('🔒')
         .setStyle(ButtonStyle.Danger)
     )
@@ -806,8 +974,8 @@ function buildPurchaseWelcomeCard(params: {
     title: `🛒 Ticket Purchase • #${ticketCode}`,
     description: `${greeting}\n\n${formatBlock}\n\n${guide}`,
     footer: sellerUserId
-      ? 'Invoice masuk otomatis ke Riwayat Invoice QRIS Manual • Hanya pembeli & penanggung jawab produk yang dapat membalas.'
-      : 'Invoice masuk otomatis ke Riwayat Invoice QRIS Manual • Hanya pembuat tiket & admin yang melihat channel ini.',
+      ? 'Penanggung Jawab produk & Admin dapat menekan ACC Produk atau Close Ticket.'
+      : 'Invoice otomatis masuk ke Riwayat QRIS • Penanggung Jawab produk & Admin dapat menekan ACC Produk atau Close Ticket.',
     actionRows: rows,
   });
 }
@@ -907,7 +1075,17 @@ export async function buildQrisCardMessagePayload(params: {
       .setCustomId(`vienna_qris_submit:${invoice.id}`)
       .setLabel('Submit Payment Proof')
       .setEmoji('📤')
-      .setStyle(ButtonStyle.Primary)
+      .setStyle(ButtonStyle.Primary),
+    new ButtonBuilder()
+      .setCustomId(`vienna_qris_acc:${invoice.id}`)
+      .setLabel('ACC Produk')
+      .setEmoji('✅')
+      .setStyle(ButtonStyle.Success),
+    new ButtonBuilder()
+      .setCustomId(`vienna_ticket_close:${invoice.ticketCode}`)
+      .setLabel('Close Ticket')
+      .setEmoji('🔒')
+      .setStyle(ButtonStyle.Danger)
   );
 
   const sellerLabel = formatSellerMentionOrName(
@@ -1673,6 +1851,175 @@ export async function handleGuildMemberRemove(
   }
 }
 
+async function enforceAutoModOnMessage(
+  client: Client,
+  message: Message,
+  store: PersistedStore,
+  gData: GuildViennaData,
+  ctx: RuntimeContext,
+  options: { checkSpamRate: boolean }
+): Promise<boolean> {
+  if (!message.guild || message.author.bot) return false;
+  const member = message.member;
+  const exempt =
+    !member ||
+    member.permissions.has(PermissionFlagsBits.Administrator) ||
+    member.permissions.has(PermissionFlagsBits.ManageMessages) ||
+    (Boolean(gData.modRoleId) && member.roles.cache.has(gData.modRoleId));
+
+  if (exempt) return false;
+
+  const content = (message.content ?? '').trim();
+  const isNsfwChannel =
+    message.channel && 'nsfw' in message.channel ? Boolean(message.channel.nsfw) : false;
+
+  const attachmentsList = message.attachments
+    ? [...message.attachments.values()].map((att) => ({
+        name: att.name,
+        url: att.url,
+        proxyURL: att.proxyURL,
+        contentType: att.contentType,
+        description: att.description,
+        spoiler: att.spoiler,
+      }))
+    : [];
+
+  const embedsList = Array.isArray(message.embeds)
+    ? message.embeds.map((em) => ({
+        title: em.title,
+        description: em.description,
+        url: em.url,
+        footer: em.footer ? { text: em.footer.text } : null,
+        image: em.image ? { url: em.image.url } : null,
+        thumbnail: em.thumbnail ? { url: em.thumbnail.url } : null,
+      }))
+    : [];
+
+  const detected = evaluateAutoModMessage({
+    guildId: message.guild.id,
+    authorId: message.author.id,
+    content,
+    mentionCount: message.mentions.users.size + message.mentions.roles.size,
+    isNsfwChannel,
+    attachments: attachmentsList,
+    embeds: embedsList,
+    autoMod: gData.autoMod,
+  });
+
+  let triggeredRule: AutoModRuleKey | null = detected?.rule ?? null;
+  let ruleReason = detected?.reason ?? '';
+  const ruleDetail = detected?.detail ?? '';
+
+  if (!triggeredRule && options.checkSpamRate && gData.autoMod.antiSpam) {
+    const key = `${message.guild.id}:${message.author.id}`;
+    const now = Date.now();
+    const timestamps = (spamWindow.get(key) ?? []).filter((t) => now - t < 5000);
+    timestamps.push(now);
+    spamWindow.set(key, timestamps);
+    if (timestamps.length > 4) {
+      triggeredRule = 'antiSpam';
+      ruleReason = 'Spam pesan cepat (>4 pesan dalam 5 detik)';
+    }
+  }
+
+  if (!triggeredRule) return false;
+
+  await message.delete().catch(() => undefined);
+
+  const basePunishment: PunishmentType =
+    gData.autoMod.punishments[triggeredRule] ?? 'warn';
+  const existingWarnings = (gData.warnings[member.id] ?? []).length;
+  const escalatedAction = resolveEscalatedPunishment({
+    guildId: message.guild.id,
+    userId: message.author.id,
+    basePunishment,
+    autoEscalate: Boolean(gData.autoMod.autoEscalate),
+    existingWarningCount: existingWarnings,
+  });
+
+  const noticeText =
+    triggeredRule === 'antiSpam'
+      ? `<@${message.author.id}> Jangan spam chat ya sayang🥰`
+      : triggeredRule === 'antiPhishing'
+        ? `🛡️ Pesan dari <@${message.author.id}> dihapus otomatis (terdeteksi **phishing / scam / file berbahaya**). Tindakan: **${escalatedAction.punishment.toUpperCase()}**.`
+        : triggeredRule === 'antiPorn'
+          ? `🔞 Pesan dari <@${message.author.id}> dihapus otomatis (terdeteksi **link / media pornografi & NSFW**). Tindakan: **${escalatedAction.punishment.toUpperCase()}**.`
+          : triggeredRule === 'antiImageSpam'
+            ? `🖼️ Pesan dari <@${message.author.id}> dihapus otomatis (terdeteksi **spam gambar/media**). Tindakan: **${escalatedAction.punishment.toUpperCase()}**.`
+            : null;
+
+  if (noticeText && message.channel && 'send' in message.channel && typeof message.channel.send === 'function') {
+    const warnMsg = await message.channel
+      .send({
+        content: noticeText,
+        allowedMentions: { users: [message.author.id], parse: [] },
+      })
+      .catch(() => null);
+    if (warnMsg) setTimeout(() => void warnMsg.delete().catch(() => undefined), 5000);
+  }
+
+  const finalPunishment = escalatedAction.punishment;
+  let punishmentApplied: PunishmentType = finalPunishment;
+  try {
+    if (finalPunishment === 'timeout' && member.moderatable) {
+      await member.timeout(escalatedAction.timeoutMs || 10 * 60 * 1000, `AutoMod: ${ruleReason}`);
+    } else if (finalPunishment === 'kick' && member.kickable) {
+      await member.kick(`AutoMod: ${ruleReason}`);
+    } else if (finalPunishment === 'ban' && member.bannable) {
+      await member.ban({
+        reason: `AutoMod: ${ruleReason}`,
+        ...(escalatedAction.deleteMessageSeconds > 0
+          ? { deleteMessageSeconds: escalatedAction.deleteMessageSeconds }
+          : {}),
+      });
+    } else {
+      punishmentApplied = 'warn';
+      const list = gData.warnings[member.id] ?? [];
+      list.push({
+        id: crypto.randomUUID().slice(0, 8),
+        moderatorId: client.user?.id ?? 'automod',
+        reason: `AutoMod: ${ruleReason}`,
+        timestamp: Date.now(),
+      });
+      gData.warnings[member.id] = list;
+    }
+  } catch {
+    punishmentApplied = 'warn';
+  }
+
+  const reasonSummary = [
+    ruleReason,
+    ruleDetail ? `[${ruleDetail}]` : '',
+    `→ ${punishmentApplied}${escalatedAction.escalated ? ` (eskalasi #${escalatedAction.strikeCount})` : ''}`,
+  ]
+    .filter(Boolean)
+    .join(' ');
+
+  await recordModCase(message.guild, gData, store, {
+    action: 'automod',
+    targetId: message.author.id,
+    targetTag: message.author.tag,
+    moderatorId: client.user?.id ?? 'automod',
+    moderatorTag: client.user?.tag ?? 'Vienna AutoMod',
+    reason: reasonSummary,
+  });
+  ctx.pushLog('mod', `AutoMod: ${ruleReason}`, `${message.author.tag} (${punishmentApplied})`);
+  return true;
+}
+
+export async function handleMessageUpdate(
+  client: Client,
+  newMessage: Message,
+  ctx: RuntimeContext
+): Promise<void> {
+  if (!newMessage.guild || newMessage.author?.bot) return;
+  const store = ctx.getStore();
+  const gData = ensureGuildData(store, newMessage.guild.id);
+  await enforceAutoModOnMessage(client, newMessage, store, gData, ctx, {
+    checkSpamRate: false,
+  });
+}
+
 export async function handleMessageCreate(
   client: Client,
   message: Message,
@@ -1711,17 +2058,27 @@ export async function handleMessageCreate(
             ...(sellerFieldLabel ? [{ name: 'Penanggung Jawab', value: sellerFieldLabel, inline: true }] : [])
           )
           .setImage(firstAtt.url)
-          .setFooter({ text: 'Penjual/Admin: jalankan /acc payment di channel ini untuk menyetujui' })
+          .setFooter({ text: 'Penanggung Jawab / Admin: tekan tombol ACC Produk atau Deny Payment di bawah' })
           .setTimestamp();
 
-        const denyRow = new ActionRowBuilder<ButtonBuilder>().addComponents(
+        const reviewActionRow = new ActionRowBuilder<ButtonBuilder>().addComponents(
+          new ButtonBuilder()
+            .setCustomId(`vienna_qris_acc:${inv.id}`)
+            .setLabel('ACC Produk')
+            .setEmoji('✅')
+            .setStyle(ButtonStyle.Success),
           new ButtonBuilder()
             .setCustomId(`vienna_qris_deny:${inv.id}`)
             .setLabel('Deny Payment')
-            .setStyle(ButtonStyle.Danger)
+            .setStyle(ButtonStyle.Danger),
+          new ButtonBuilder()
+            .setCustomId(`vienna_ticket_close:${inv.ticketCode}`)
+            .setLabel('Close Ticket')
+            .setEmoji('🔒')
+            .setStyle(ButtonStyle.Secondary)
         );
 
-        const reviewMsg = await message.reply({ embeds: [reviewEmbed], components: [denyRow] });
+        const reviewMsg = await message.reply({ embeds: [reviewEmbed], components: [reviewActionRow] });
         inv.reviewMessageId = reviewMsg.id;
         saveStore(store);
         ctx.pushLog('payment', `Bukti QRIS dikirim (#${inv.ticketCode})`, `${message.author.tag} · ${formatRupiah(inv.amount)}`);
@@ -1800,7 +2157,17 @@ export async function handleMessageCreate(
             .setCustomId(`vienna_ticket_qris:${openInv.id}`)
             .setLabel('Kirim QRIS')
             .setEmoji('💳')
-            .setStyle(ButtonStyle.Primary)
+            .setStyle(ButtonStyle.Primary),
+          new ButtonBuilder()
+            .setCustomId(`vienna_qris_acc:${openInv.id}`)
+            .setLabel('ACC Produk')
+            .setEmoji('✅')
+            .setStyle(ButtonStyle.Success),
+          new ButtonBuilder()
+            .setCustomId(`vienna_ticket_close:${openInv.ticketCode}`)
+            .setLabel('Close Ticket')
+            .setEmoji('🔒')
+            .setStyle(ButtonStyle.Danger)
         );
         await message
           .reply({
@@ -1837,82 +2204,11 @@ export async function handleMessageCreate(
   }
 
   // 3. AutoMod (exempts Administrator, ManageMessages, and configured Mod Role)
-  const exempt =
-    !member ||
-    member.permissions.has(PermissionFlagsBits.Administrator) ||
-    member.permissions.has(PermissionFlagsBits.ManageMessages) ||
-    (Boolean(gData.modRoleId) && member.roles.cache.has(gData.modRoleId));
-
-  if (!exempt) {
-    let triggeredRule: AutoModRuleKey | null = null;
-    let ruleReason = '';
-
-    if (gData.autoMod.inviteFilter && /(discord\.gg|discord\.com\/invite)\/[a-zA-Z0-9-]+/i.test(content)) {
-      triggeredRule = 'inviteFilter';
-      ruleReason = 'Mengirim link invite Discord';
-    } else if (gData.autoMod.antiLink && /(https?:\/\/|www\.)\S+/i.test(content)) {
-      triggeredRule = 'antiLink';
-      ruleReason = 'Mengirim link eksternal';
-    } else if (gData.autoMod.mentionSpam && message.mentions.users.size + message.mentions.roles.size >= 5) {
-      triggeredRule = 'mentionSpam';
-      ruleReason = 'Mention spam (5+ mention)';
-    } else if (gData.autoMod.antiSpam) {
-      const key = `${message.guild.id}:${message.author.id}`;
-      const now = Date.now();
-      const timestamps = (spamWindow.get(key) ?? []).filter((t) => now - t < 5000);
-      timestamps.push(now);
-      spamWindow.set(key, timestamps);
-      if (timestamps.length > 4) {
-        triggeredRule = 'antiSpam';
-        ruleReason = 'Spam pesan cepat (>4 pesan dalam 5 detik)';
-      }
-    }
-
-    if (triggeredRule) {
-      await message.delete().catch(() => undefined);
-      if (triggeredRule === 'antiSpam' && 'send' in message.channel) {
-        const warnMsg = await message.channel
-          .send({
-            content: `<@${message.author.id}> Jangan spam chat ya sayang🥰`,
-            allowedMentions: { users: [message.author.id], parse: [] },
-          })
-          .catch(() => null);
-        if (warnMsg) setTimeout(() => void warnMsg.delete().catch(() => undefined), 5000);
-      }
-
-      const punishment = gData.autoMod.punishments[triggeredRule];
-      try {
-        if (punishment === 'timeout' && member.moderatable) {
-          await member.timeout(10 * 60 * 1000, `AutoMod: ${ruleReason}`);
-        } else if (punishment === 'kick' && member.kickable) {
-          await member.kick(`AutoMod: ${ruleReason}`);
-        } else if (punishment === 'ban' && member.bannable) {
-          await member.ban({ reason: `AutoMod: ${ruleReason}` });
-        } else {
-          const list = gData.warnings[member.id] ?? [];
-          list.push({
-            id: crypto.randomUUID().slice(0, 8),
-            moderatorId: client.user?.id ?? 'automod',
-            reason: `AutoMod: ${ruleReason}`,
-            timestamp: Date.now(),
-          });
-          gData.warnings[member.id] = list;
-        }
-      } catch {
-        // Hierarchy prevented punishment
-      }
-
-      await recordModCase(message.guild, gData, store, {
-        action: 'automod',
-        targetId: message.author.id,
-        targetTag: message.author.tag,
-        moderatorId: client.user?.id ?? 'automod',
-        moderatorTag: client.user?.tag ?? 'Vienna AutoMod',
-        reason: `${ruleReason} → ${punishment}`,
-      });
-      ctx.pushLog('mod', `AutoMod: ${ruleReason}`, `${message.author.tag} (${punishment})`);
-      return;
-    }
+  const modHandled = await enforceAutoModOnMessage(client, message, store, gData, ctx, {
+    checkSpamRate: true,
+  });
+  if (modHandled) {
+    return;
   }
 
   // 4. Custom Prefix Commands & Auto-Responder (plus m! shorthand for music commands like m!p\nhttps://...)
@@ -2754,8 +3050,11 @@ export async function handleSlashCommand(
   }
 
   if (interaction.commandName === 'qrist') {
-    if (!isBotAdmin(member, gData)) {
-      await interaction.reply({ content: 'Hanya Admin bot / Manage Server yang dapat membuat invoice QRIS.', flags: MessageFlags.Ephemeral });
+    const activeTicketForQrist = gData.activeTickets.find((t) => t.channelId === interaction.channelId);
+    const invForQrist = gData.invoices.find((i) => i.channelId === interaction.channelId && i.status === 'unpaid');
+    const qristSellerRef = getEffectiveSellerRef(gData, activeTicketForQrist, invForQrist);
+    if (!isTicketSellerOrAdmin(member, qristSellerRef, gData)) {
+      await interaction.reply({ content: 'Hanya Penanggung Jawab produk atau Admin bot yang dapat membuat invoice QRIS.', flags: MessageFlags.Ephemeral });
       return;
     }
     const modal = new ModalBuilder()
@@ -2786,7 +3085,7 @@ export async function handleSlashCommand(
     const pendingInChannel = gData.invoices.filter(
       (i) => i.channelId === interaction.channelId && i.status === 'pending'
     );
-    const sellerTicketRef = activeTicketForAcc ?? (pendingInChannel[0]?.sellerUserId ? { sellerUserId: pendingInChannel[0].sellerUserId } : undefined);
+    const sellerTicketRef = getEffectiveSellerRef(gData, activeTicketForAcc, pendingInChannel[0]);
     if (!isTicketSellerOrAdmin(member, sellerTicketRef, gData)) {
       await interaction.reply({ content: 'Hanya Penanggung Jawab produk atau Admin bot yang dapat menyetujui pembayaran.', flags: MessageFlags.Ephemeral });
       return;
@@ -2803,80 +3102,27 @@ export async function handleSlashCommand(
     }
 
     const inv = pendingInChannel[0];
-    inv.status = 'paid';
-    inv.updatedAt = Date.now();
-    saveStore(store);
-
-    const ch = interaction.channel;
-    if (ch && ch.isTextBased()) {
-      try {
-        const invMsg = await ch.messages.fetch(inv.invoiceMessageId);
-        const paidCard = new ContainerBuilder()
-          .setAccentColor(0x6f42c1)
-          .addTextDisplayComponents(new TextDisplayBuilder().setContent('## ୨୧ PAYMENT CONFIRMED'))
-          .addTextDisplayComponents(
-            new TextDisplayBuilder().setContent(
-              [
-                `**Barang:** ${inv.product}`,
-                `**Harga:** ${formatRupiah(inv.amount)}`,
-                '**Status:** Berhasil',
-                `**Referensi:** \`${inv.id}\``,
-              ].join('\n')
-            )
-          )
-          .addTextDisplayComponents(
-            new TextDisplayBuilder().setContent('-# BloomStore • Transaction Verified')
-          );
-        await invMsg.edit({
-          components: [paidCard],
-          attachments: [],
-          flags: MessageFlags.IsComponentsV2,
-          allowedMentions: { parse: [] },
-        });
-      } catch {
-        // Ignore if original invoice message deleted
-      }
-
-      if (inv.reviewMessageId) {
-        try {
-          const revMsg = await ch.messages.fetch(inv.reviewMessageId);
-          const revEmbed = new EmbedBuilder()
-            .setColor(0x16a34a)
-            .setTitle(`Bukti Disetujui • #${inv.ticketCode}`)
-            .setDescription(`Disetujui oleh <@${interaction.user.id}>`)
-            .setTimestamp(inv.updatedAt);
-          if (inv.proofUrl) revEmbed.setThumbnail(inv.proofUrl);
-          await revMsg.edit({ embeds: [revEmbed], components: [] });
-        } catch {
-          // Ignore
-        }
-      }
-    }
-
-    const buyerId = inv.buyerId ?? inv.submittedById;
+    const result = await approveInvoicePayment({
+      client,
+      guild,
+      store,
+      gData,
+      channel: interaction.channel as unknown as {
+        id: string;
+        isTextBased: () => boolean;
+        messages?: { fetch: (id: string) => Promise<{ edit: (payload: Record<string, unknown>) => Promise<unknown> }> };
+      } | null,
+      inv,
+      approverId: interaction.user.id,
+      approverTag: interaction.user.tag,
+      isSellerOnly: !isBotAdmin(member, gData),
+      ctx,
+    });
     await interaction.reply({
-      content:
-        '✅ Pembayaran Berhasil!\n\nTerima kasih telah berbelanja di Aurevien Empire ♡\n\nPembayaran kamu telah berhasil dikonfirmasi oleh admin. Pesananmu akan segera diproses. Silakan tunggu informasi selanjutnya di ticket ini.',
+      content: result.content,
+      components: [result.closeRow],
       allowedMentions: { parse: [] },
     });
-
-    const logChannelId = gData.ticket.purchaseLogChannelId || (process.env.PURCHASE_LOG_CHANNEL_ID ?? '').trim();
-    if (logChannelId) {
-      await sendPurchaseLogMessage({
-        client,
-        guild,
-        store,
-        gData,
-        channelId: logChannelId,
-        ticketCode: inv.ticketCode,
-        buyerId,
-        product: inv.product,
-        amount: inv.amount,
-        timestamp: inv.updatedAt,
-      }).catch(() => undefined);
-    }
-
-    ctx.pushLog('payment', `Pembayaran disetujui (#${inv.ticketCode})`, `${inv.product} · ${formatRupiah(inv.amount)}`);
     return;
   }
 
@@ -3008,6 +3254,24 @@ export async function handleSlashCommand(
     await interaction.reply({
       content: `Hukuman AutoMod untuk **${filter}** diatur ke **${hukuman}**.`,
       flags: MessageFlags.Ephemeral,
+    });
+    return;
+  }
+
+  if (interaction.commandName === 'server-scan') {
+    await interaction.deferReply({ flags: MessageFlags.Ephemeral });
+    const snapshot = await scanGuildStructure(guild, 'manual');
+    store.structureSnapshots = store.structureSnapshots ?? {};
+    store.structureSnapshots[guild.id] = snapshot;
+    saveStore(store);
+    const summary = formatStructureSummary(snapshot);
+    ctx.pushLog(
+      'system',
+      `Struktur server dipindai: ${guild.name}`,
+      `${snapshot.channels.length} channel · ${snapshot.roles.length} role`
+    );
+    await interaction.editReply({
+      content: `${summary.previewText}\n\n✅ Tersimpan di \`structureSnapshots.${guild.id}\` dan siap dilihat/diunduh di Dashboard.`,
     });
     return;
   }
@@ -3798,7 +4062,9 @@ export async function handleButton(
     const parts = interaction.customId.split(':');
     const code = parts[parts.length - 1] ?? '';
     const activeTicket = gData.activeTickets.find((t) => t.code === code || t.channelId === interaction.channelId);
-    if (!isTicketSellerOrAdmin(member, activeTicket, gData)) {
+    const ticketInvoice = gData.invoices.find((i) => i.ticketCode === code || i.channelId === interaction.channelId);
+    const sellerRef = getEffectiveSellerRef(gData, activeTicket, ticketInvoice);
+    if (!isTicketSellerOrAdmin(member, sellerRef, gData)) {
       await interaction.reply({ content: 'Hanya Penanggung Jawab produk atau Admin yang dapat menutup tiket ini.', flags: MessageFlags.Ephemeral });
       return;
     }
@@ -3809,6 +4075,61 @@ export async function handleButton(
     setTimeout(() => {
       void interaction.channel?.delete().catch(() => undefined);
     }, 3000).unref?.();
+    return;
+  }
+
+  if (
+    interaction.customId.startsWith('vienna_qris_acc:') ||
+    interaction.customId.startsWith('payment:acc:')
+  ) {
+    const parts = interaction.customId.split(':');
+    const invoiceId = parts[parts.length - 1] ?? '';
+    const inv = gData.invoices.find((i) => i.id === invoiceId);
+    const activeTicket = gData.activeTickets.find(
+      (t) => t.channelId === interaction.channelId || (inv && t.code === inv.ticketCode)
+    );
+    const sellerRef = getEffectiveSellerRef(gData, activeTicket, inv);
+    if (!isTicketSellerOrAdmin(member, sellerRef, gData)) {
+      await interaction.reply({
+        content: 'Hanya Penanggung Jawab produk atau Admin yang dapat menyetujui (ACC) produk/pembayaran ini.',
+        flags: MessageFlags.Ephemeral,
+      });
+      return;
+    }
+    if (!inv) {
+      await interaction.reply({ content: 'Data invoice/produk tidak ditemukan.', flags: MessageFlags.Ephemeral });
+      return;
+    }
+    if (inv.status === 'paid') {
+      await interaction.reply({ content: `Produk **#${inv.ticketCode}** sudah pernah di-ACC sebelumnya.`, flags: MessageFlags.Ephemeral });
+      return;
+    }
+    if (inv.status === 'denied') {
+      await interaction.reply({ content: 'Transaksi ini sudah ditolak. Buat invoice baru jika ingin ACC ulang.', flags: MessageFlags.Ephemeral });
+      return;
+    }
+
+    const result = await approveInvoicePayment({
+      client,
+      guild,
+      store,
+      gData,
+      channel: interaction.channel as unknown as {
+        id: string;
+        isTextBased: () => boolean;
+        messages?: { fetch: (id: string) => Promise<{ edit: (payload: Record<string, unknown>) => Promise<unknown> }> };
+      } | null,
+      inv,
+      approverId: interaction.user.id,
+      approverTag: interaction.user.tag,
+      isSellerOnly: !isBotAdmin(member, gData),
+      ctx,
+    });
+    await interaction.reply({
+      content: result.content,
+      components: [result.closeRow],
+      allowedMentions: { users: inv.buyerId ? [inv.buyerId] : [], parse: [] },
+    });
     return;
   }
 
@@ -3853,7 +4174,7 @@ export async function handleButton(
     const invoiceId = parts[parts.length - 1] ?? '';
     const inv = gData.invoices.find((i) => i.id === invoiceId);
     const activeTicket = gData.activeTickets.find((t) => t.channelId === interaction.channelId || (inv && t.code === inv.ticketCode));
-    const sellerRef = activeTicket ?? (inv?.sellerUserId ? { sellerUserId: inv.sellerUserId } : undefined);
+    const sellerRef = getEffectiveSellerRef(gData, activeTicket, inv);
     if (!isTicketSellerOrAdmin(member, sellerRef, gData)) {
       await interaction.reply({ content: 'Hanya Penanggung Jawab produk atau Admin yang dapat menolak pembayaran.', flags: MessageFlags.Ephemeral });
       return;
@@ -4667,7 +4988,17 @@ export async function handleStringSelect(
         .setCustomId(`vienna_ticket_qris:${inv.id}`)
         .setLabel('Kirim QRIS')
         .setEmoji('💳')
-        .setStyle(ButtonStyle.Primary)
+        .setStyle(ButtonStyle.Primary),
+      new ButtonBuilder()
+        .setCustomId(`vienna_qris_acc:${inv.id}`)
+        .setLabel('ACC Produk')
+        .setEmoji('✅')
+        .setStyle(ButtonStyle.Success),
+      new ButtonBuilder()
+        .setCustomId(`vienna_ticket_close:${inv.ticketCode}`)
+        .setLabel('Close Ticket')
+        .setEmoji('🔒')
+        .setStyle(ButtonStyle.Danger)
     );
     const sellerLabel = formatSellerMentionOrName(resolvedSeller.displayName, resolvedSeller.userId);
     const filledFormat = [

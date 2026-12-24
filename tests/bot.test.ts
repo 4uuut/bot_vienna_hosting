@@ -14,11 +14,13 @@ import {
   buildManualProductCardPayload,
   buildPurchaseLogCard,
   buildVerifyContainer,
+  getEffectiveSellerRef,
   handleButton,
   handleGuildMemberAdd,
   handleGuildMemberRemove,
   handleInteractionCreate,
   handleMessageCreate,
+  handleMessageUpdate,
   handleModalSubmit,
   handleSlashCommand,
   handleStringSelect,
@@ -36,6 +38,16 @@ import { applyDeclarativeUpdate, buildExportBundle } from '../bot/importer.ts';
 import { sanitizeBridgeStatus, verifyBridgeSecret } from '../bot/bridge.ts';
 import { DEFAULT_STORE, ensureGuildData, loadStore, saveStore } from '../bot/store.ts';
 import type { PersistedStore } from '../bot/store.ts';
+import {
+  clearAutoModTransientState,
+  evaluateAutoModMessage,
+  normalizeDomainList,
+  resolveEscalatedPunishment,
+} from '../bot/automod.ts';
+import {
+  formatStructureSummary,
+  scanGuildStructure,
+} from '../bot/guildScanner.ts';
 import {
   buildFfmpegOpusArgs,
   buildMusicControlRows,
@@ -2334,6 +2346,508 @@ test('music search filters out snipped previews and ranks full-length matching t
   assert.ok(fullScore > clipScore);
   assert.ok(fullScore > compilationScore);
 });
+
+test('Penanggung Jawab can ACC Produk and Close Ticket, unrelated members are blocked, and swapped-order pricelist names match catalog', async () => {
+  const ctx = createRuntimeContext();
+  const client = makeMockClient();
+  const guild = makeMockGuild('guild-pj-acc-close');
+  const gData = ensureGuildData(ctx.getStore(), guild.id);
+  gData.ticket.purchaseCategoryId = 'cat-pj-1';
+
+  const sellerId = '777000111222333444';
+  const product = {
+    id: 'prod-rbx-100',
+    code: 'RBX100',
+    name: '100 Robux Instan',
+    price: 20000,
+    description: 'Proses cepat via username',
+    imageUrl: '',
+    channelId: 'ch-pricelist',
+    footer: 'Vienna Store',
+    sellerName: '@penjual_robux',
+    sellerUserId: sellerId,
+    messageId: null,
+    createdAt: Date.now(),
+    updatedAt: Date.now(),
+  };
+  gData.products.push(product);
+
+  const ticketMessages: Array<Record<string, unknown>> = [];
+  let editedInvoiceMsg: Record<string, unknown> | undefined;
+  (guild.channels as unknown as { create: (opts: Record<string, unknown>) => Promise<Record<string, unknown>> }).create =
+    async () => ({
+      id: 'ch-pj-ticket-1',
+      url: `https://discord.com/channels/${guild.id}/ch-pj-ticket-1`,
+      isTextBased: () => true,
+      send: async (payload: Record<string, unknown>) => {
+        ticketMessages.push(payload);
+        return { id: 'msg-pj-welcome-1' };
+      },
+      messages: {
+        fetch: async (id: string) =>
+          id === 'msg-pj-welcome-1'
+            ? {
+                id,
+                edit: async (payload: Record<string, unknown>) => {
+                  editedInvoiceMsg = payload;
+                },
+              }
+            : null,
+      },
+    });
+
+  // Generic Buy button whose card text swaps word order: "Robux 100 Instan" vs catalog "100 Robux Instan"
+  const buyInteraction = {
+    customId: 'vienna_pricelist_buy',
+    guild,
+    deferred: false,
+    replied: false,
+    message: {
+      components: [
+        {
+          type: 17,
+          components: [{ type: 10, content: '## Robux 100 Instan\n`Rp 20.000`' }],
+        },
+      ],
+    },
+    user: { id: 'buyer-pj-1', username: 'Leonard', tag: 'Leonard#0001' },
+    member: { id: 'buyer-pj-1', guild, permissions: '0', roles: [] },
+    deferReply: async () => {
+      buyInteraction.deferred = true;
+    },
+    editReply: async () => {},
+    reply: async () => {},
+  };
+
+  await handleButton(client as never, buyInteraction as never, ctx);
+
+  assert.equal(gData.activeTickets.length, 1);
+  assert.equal(gData.invoices.length, 1);
+  const ticket = gData.activeTickets[0];
+  const inv = gData.invoices[0];
+  assert.equal(ticket.productCode, 'RBX100');
+  assert.equal(ticket.sellerUserId, sellerId);
+  assert.equal(ticket.sellerName, '@penjual_robux');
+
+  const welcomeJson = JSON.stringify(ticketMessages[0].components);
+  assert.match(welcomeJson, /vienna_qris_acc:/);
+  assert.match(welcomeJson, /ACC Produk/);
+  assert.doesNotMatch(welcomeJson, /Close Ticket \(Admin\)/);
+  assert.match(welcomeJson, /RBX100/);
+  assert.match(welcomeJson, new RegExp(`<@${sellerId}>`));
+
+  // Simulate an older ticket where sellerUserId was not persisted on activeTicket/invoice —
+  // getEffectiveSellerRef must still resolve it from the linked product.
+  delete ticket.sellerUserId;
+  delete inv.sellerUserId;
+  assert.equal(getEffectiveSellerRef(gData, ticket, inv)?.sellerUserId, sellerId);
+
+  const ticketChannelMock = {
+    id: ticket.channelId,
+    isTextBased: () => true,
+    messages: {
+      fetch: async (id: string) =>
+        id === inv.invoiceMessageId
+          ? {
+              id,
+              edit: async (payload: Record<string, unknown>) => {
+                editedInvoiceMsg = payload;
+              },
+            }
+          : null,
+    },
+  };
+
+  // Unrelated member CANNOT ACC
+  let deniedAccReply: Record<string, unknown> | undefined;
+  await handleButton(
+    client as never,
+    {
+      customId: `vienna_qris_acc:${inv.id}`,
+      guild,
+      channelId: ticket.channelId,
+      channel: ticketChannelMock,
+      user: { id: 'stranger-1', tag: 'Stranger#0001' },
+      member: { id: 'stranger-1', guild, permissions: '0', roles: [] },
+      reply: async (p: Record<string, unknown>) => {
+        deniedAccReply = p;
+      },
+    } as never,
+    ctx
+  );
+  assert.match(String(deniedAccReply?.content), /Hanya Penanggung Jawab produk atau Admin/);
+  assert.equal(inv.status, 'unpaid');
+
+  // Assigned Penanggung Jawab CAN ACC directly from the ticket
+  let pjAccReply: Record<string, unknown> | undefined;
+  await handleButton(
+    client as never,
+    {
+      customId: `vienna_qris_acc:${inv.id}`,
+      guild,
+      channelId: ticket.channelId,
+      channel: ticketChannelMock,
+      user: { id: sellerId, tag: 'penjual_robux#0' },
+      member: { id: sellerId, guild, permissions: '0', roles: [] },
+      reply: async (p: Record<string, unknown>) => {
+        pjAccReply = p;
+      },
+    } as never,
+    ctx
+  );
+  assert.equal(inv.status, 'paid');
+  assert.match(String(pjAccReply?.content), /Penanggung Jawab/);
+  assert.match(JSON.stringify(pjAccReply?.components), /vienna_ticket_close:/);
+  assert.ok(editedInvoiceMsg);
+  assert.match(JSON.stringify(editedInvoiceMsg.components), /PAYMENT CONFIRMED/);
+  assert.match(JSON.stringify(editedInvoiceMsg.components), /vienna_ticket_close:/);
+
+  // Double-ACC is blocked without duplicating logs
+  const logCountAfterAcc = ctx.logs.length;
+  let dupAccReply: Record<string, unknown> | undefined;
+  await handleButton(
+    client as never,
+    {
+      customId: `vienna_qris_acc:${inv.id}`,
+      guild,
+      channelId: ticket.channelId,
+      channel: ticketChannelMock,
+      user: { id: sellerId, tag: 'penjual_robux#0' },
+      member: { id: sellerId, guild, permissions: '0', roles: [] },
+      reply: async (p: Record<string, unknown>) => {
+        dupAccReply = p;
+      },
+    } as never,
+    ctx
+  );
+  assert.match(String(dupAccReply?.content), /sudah pernah di-ACC/);
+  assert.equal(ctx.logs.length, logCountAfterAcc);
+
+  // Assigned Penanggung Jawab CAN Close Ticket (resolved via product link)
+  let pjCloseReply = '';
+  await handleButton(
+    client as never,
+    {
+      customId: `vienna_ticket_close:${ticket.code}`,
+      guild,
+      channelId: ticket.channelId,
+      user: { id: sellerId, tag: 'penjual_robux#0' },
+      member: { id: sellerId, guild, permissions: '0', roles: [] },
+      reply: async (p: unknown) => {
+        pjCloseReply = String(p);
+      },
+    } as never,
+    ctx
+  );
+  assert.match(pjCloseReply, /Tiket ditutup/);
+  assert.equal(ctx.getStore().guilds[guild.id].activeTickets.length, 0);
+});
+
+test('guildScanner reads categories, channels, NSFW flags, and sorted roles, and /server-scan persists snapshot', async () => {
+  const ctx = createRuntimeContext();
+  const client = makeMockClient();
+  const guild = makeMockGuild('1555999888777666555');
+
+  const chMap = new Map<string, Record<string, unknown>>([
+    ['cat-1', { id: 'cat-1', name: 'Informasi', type: ChannelType.GuildCategory, rawPosition: 0 }],
+    ['ch-rules', { id: 'ch-rules', name: 'rules', type: ChannelType.GuildText, parentId: 'cat-1', rawPosition: 1, nsfw: false }],
+    ['ch-nsfw', { id: 'ch-nsfw', name: 'age-gated', type: ChannelType.GuildText, parentId: 'cat-1', rawPosition: 2, nsfw: true }],
+    ['vc-1', { id: 'vc-1', name: 'Lounge', type: ChannelType.GuildVoice, parentId: null, rawPosition: 3 }],
+  ]);
+  const roleMap = new Map<string, Record<string, unknown>>([
+    [guild.id, { id: guild.id, name: '@everyone', position: 0 }],
+    ['role-mod', { id: 'role-mod', name: 'Moderator', position: 5, hexColor: '#22c55e', hoist: true, managed: false, mentionable: true, members: { size: 3 } }],
+    ['role-owner', { id: 'role-owner', name: 'Owner', position: 10, hexColor: '#6366f1', hoist: true, managed: false, mentionable: false, members: { size: 1 } }],
+  ]);
+  (guild.channels as unknown as Record<string, unknown>).cache = chMap;
+  (guild.channels as unknown as Record<string, unknown>).fetch = async () => chMap;
+  (guild.roles as unknown as Record<string, unknown>).everyone = { id: guild.id };
+  (guild.roles as unknown as Record<string, unknown>).cache = roleMap;
+  (guild.roles as unknown as Record<string, unknown>).fetch = async () => roleMap;
+
+  const snap = await scanGuildStructure(guild as never, 'guild_join');
+  assert.equal(snap.trigger, 'guild_join');
+  assert.equal(snap.channels.length, 4);
+  assert.equal(snap.channels.find((c) => c.id === 'ch-rules')?.parentName, 'Informasi');
+  assert.equal(snap.channels.find((c) => c.id === 'ch-nsfw')?.nsfw, true);
+  assert.equal(snap.roles.length, 2);
+  assert.equal(snap.roles[0].name, 'Owner');
+  assert.equal(snap.roles[1].name, 'Moderator');
+
+  const summary = formatStructureSummary(snap);
+  assert.equal(summary.categoryCount, 1);
+  assert.equal(summary.textCount, 2);
+  assert.equal(summary.voiceCount, 1);
+  assert.match(summary.previewText, /Informasi/);
+  assert.match(summary.previewText, /@Owner/);
+
+  let scanReply = '';
+  await handleSlashCommand(
+    client as never,
+    {
+      commandName: 'server-scan',
+      guild,
+      user: { id: 'admin-1', tag: 'Admin#0001' },
+      member: makeAdminMember(guild.id, 'admin-1'),
+      deferReply: async () => {},
+      editReply: async (p: Record<string, unknown>) => {
+        scanReply = String(p.content);
+      },
+      reply: async (p: Record<string, unknown>) => {
+        scanReply = String(p.content);
+      },
+    } as never,
+    ctx
+  );
+  assert.match(scanReply, /Tersimpan/);
+  assert.equal(ctx.getStore().structureSnapshots?.[guild.id]?.channels.length, 4);
+});
+
+test('AutoMod blocks phishing, malware, porn links/media, image spam, and supports auto-escalation + message edits', async () => {
+  clearAutoModTransientState();
+  const baseAutoMod = ensureGuildData(structuredClone(DEFAULT_STORE), 'g-automod-sec').autoMod;
+  baseAutoMod.antiLink = false; // isolate phishing, porn, and image spam rules
+
+  // 1. Phishing & typosquatting
+  assert.equal(
+    evaluateAutoModMessage({
+      guildId: 'g-am',
+      authorId: 'u1',
+      content: 'Free nitro here! https://dlscord-nitro.com/claim',
+      mentionCount: 0,
+      autoMod: baseAutoMod,
+    })?.rule,
+    'antiPhishing'
+  );
+  assert.equal(
+    evaluateAutoModMessage({
+      guildId: 'g-am',
+      authorId: 'u1',
+      content: 'Check your trade https://steamcommunlty.com/id/test',
+      mentionCount: 0,
+      autoMod: baseAutoMod,
+    })?.rule,
+    'antiPhishing'
+  );
+  assert.equal(
+    evaluateAutoModMessage({
+      guildId: 'g-am',
+      authorId: 'u1',
+      content: 'Get free nitro https://bit.ly/abc123',
+      mentionCount: 0,
+      autoMod: baseAutoMod,
+    })?.rule,
+    'antiPhishing'
+  );
+  assert.equal(
+    evaluateAutoModMessage({
+      guildId: 'g-am',
+      authorId: 'u1',
+      content: 'Here is the file',
+      mentionCount: 0,
+      attachments: [{ name: 'nitro_generator.exe', contentType: 'application/octet-stream' }],
+      autoMod: baseAutoMod,
+    })?.rule,
+    'antiPhishing'
+  );
+
+  // 2. Porn / NSFW links & media (blocked in regular channels, allowed in age-gated NSFW channel)
+  assert.equal(
+    evaluateAutoModMessage({
+      guildId: 'g-am',
+      authorId: 'u2',
+      content: 'cek https://www.pornhub.com/view_video.php',
+      mentionCount: 0,
+      isNsfwChannel: false,
+      autoMod: baseAutoMod,
+    })?.rule,
+    'antiPorn'
+  );
+  assert.equal(
+    evaluateAutoModMessage({
+      guildId: 'g-am',
+      authorId: 'u2',
+      content: 'visit example.xxx',
+      mentionCount: 0,
+      isNsfwChannel: false,
+      autoMod: baseAutoMod,
+    })?.rule,
+    'antiPorn'
+  );
+  assert.equal(
+    evaluateAutoModMessage({
+      guildId: 'g-am',
+      authorId: 'u2',
+      content: 'nonton',
+      mentionCount: 0,
+      attachments: [{ name: 'SPOILER_bokep_viral.mp4', contentType: 'video/mp4', spoiler: true }],
+      isNsfwChannel: false,
+      autoMod: baseAutoMod,
+    })?.rule,
+    'antiPorn'
+  );
+  assert.equal(
+    evaluateAutoModMessage({
+      guildId: 'g-am',
+      authorId: 'u2',
+      content: 'cek https://www.pornhub.com/view_video.php',
+      mentionCount: 0,
+      isNsfwChannel: true,
+      autoMod: baseAutoMod,
+    }),
+    null
+  );
+
+  // 3. Domain allowlist uses strict hostname boundary (notyoutube.com must NOT bypass youtube.com)
+  const listAutoMod = {
+    ...baseAutoMod,
+    antiLink: true,
+    allowedDomains: normalizeDomainList('youtube.com\nhttps://www.tenor.com/'),
+    blockedDomains: normalizeDomainList('scam-custom.xyz'),
+  };
+  assert.equal(
+    evaluateAutoModMessage({
+      guildId: 'g-am',
+      authorId: 'u3',
+      content: 'https://www.youtube.com/watch?v=dQw4w9WgXcQ',
+      mentionCount: 0,
+      autoMod: listAutoMod,
+    }),
+    null
+  );
+  assert.equal(
+    evaluateAutoModMessage({
+      guildId: 'g-am',
+      authorId: 'u3',
+      content: 'https://notyoutube.com/bad',
+      mentionCount: 0,
+      autoMod: listAutoMod,
+    })?.rule,
+    'antiLink'
+  );
+  assert.equal(
+    evaluateAutoModMessage({
+      guildId: 'g-am',
+      authorId: 'u3',
+      content: 'https://scam-custom.xyz/login',
+      mentionCount: 0,
+      autoMod: listAutoMod,
+    })?.rule,
+    'antiPhishing'
+  );
+
+  // 4. Image spam: 4 attachments at once OR >3 image messages in 10s
+  assert.equal(
+    evaluateAutoModMessage({
+      guildId: 'g-img',
+      authorId: 'u4',
+      content: '',
+      mentionCount: 0,
+      attachments: [
+        { name: 'a.png', contentType: 'image/png' },
+        { name: 'b.png', contentType: 'image/png' },
+        { name: 'c.png', contentType: 'image/png' },
+        { name: 'd.png', contentType: 'image/png' },
+      ],
+      autoMod: baseAutoMod,
+    })?.rule,
+    'antiImageSpam'
+  );
+
+  const now = Date.now();
+  for (let i = 0; i < 3; i++) {
+    assert.equal(
+      evaluateAutoModMessage({
+        guildId: 'g-img-rate',
+        authorId: 'u5',
+        content: '',
+        mentionCount: 0,
+        attachments: [{ name: `pic-${i}.jpg`, contentType: 'image/jpeg' }],
+        autoMod: baseAutoMod,
+        now: now + i * 1000,
+      }),
+      null
+    );
+  }
+  assert.equal(
+    evaluateAutoModMessage({
+      guildId: 'g-img-rate',
+      authorId: 'u5',
+      content: '',
+      mentionCount: 0,
+      attachments: [{ name: 'pic-4.jpg', contentType: 'image/jpeg' }],
+      autoMod: baseAutoMod,
+      now: now + 3500,
+    })?.rule,
+    'antiImageSpam'
+  );
+
+  // 5. Auto-escalation ladder
+  clearAutoModTransientState();
+  assert.equal(
+    resolveEscalatedPunishment({ guildId: 'g-esc', userId: 'u6', basePunishment: 'warn', autoEscalate: true }).punishment,
+    'warn'
+  );
+  assert.equal(
+    resolveEscalatedPunishment({ guildId: 'g-esc', userId: 'u6', basePunishment: 'warn', autoEscalate: true }).punishment,
+    'timeout'
+  );
+  assert.equal(
+    resolveEscalatedPunishment({ guildId: 'g-esc', userId: 'u6', basePunishment: 'warn', autoEscalate: true }).punishment,
+    'kick'
+  );
+  const banStep = resolveEscalatedPunishment({ guildId: 'g-esc', userId: 'u6', basePunishment: 'warn', autoEscalate: true });
+  assert.equal(banStep.punishment, 'ban');
+  assert.equal(banStep.deleteMessageSeconds, 86_400);
+
+  // 6. MessageUpdate bypass attempt triggers automatic ban + message delete + defanged log
+  clearAutoModTransientState();
+  const ctx = createRuntimeContext();
+  const client = makeMockClient();
+  const guild = makeMockGuild('g-edit-phish');
+  const gData = ensureGuildData(ctx.getStore(), guild.id);
+  let deleted = false;
+  let banOpts: Record<string, unknown> | undefined;
+  const badMember = {
+    id: 'phisher-1',
+    guild,
+    moderatable: true,
+    kickable: true,
+    bannable: true,
+    permissions: { has: () => false },
+    roles: { cache: { has: () => false } },
+    ban: async (opts: Record<string, unknown>) => {
+      banOpts = opts;
+    },
+  };
+  await handleMessageUpdate(
+    client as never,
+    {
+      guild,
+      channelId: 'ch-gen',
+      channel: {
+        id: 'ch-gen',
+        nsfw: false,
+        send: async () => null,
+      },
+      author: { id: 'phisher-1', tag: 'Phisher#0001', bot: false },
+      member: badMember,
+      content: 'Edited link: https://dlscord-nitro.com/free',
+      attachments: new Map(),
+      embeds: [],
+      mentions: { users: { size: 0 }, roles: { size: 0 } },
+      delete: async () => {
+        deleted = true;
+      },
+    } as never,
+    ctx
+  );
+  assert.equal(deleted, true);
+  assert.equal(banOpts?.deleteMessageSeconds, 86_400);
+  assert.equal(gData.modCases[0].action, 'automod');
+  assert.match(gData.modCases[0].reason, /dlscord-nitro\[\.\]com/);
+});
+
 
 
 

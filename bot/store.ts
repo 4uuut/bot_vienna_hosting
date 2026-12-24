@@ -4,6 +4,7 @@ import type {
   AutoResponderRule,
   BotSettings,
   CustomCommand,
+  GuildStructureSnapshot,
   GuildViennaData,
   VercelBridgeConfig,
 } from '../src/types.ts';
@@ -35,6 +36,7 @@ export interface PersistedStore {
   commands: CustomCommand[];
   autoResponders: AutoResponderRule[];
   guilds: Record<string, GuildViennaData>;
+  structureSnapshots?: Record<string, GuildStructureSnapshot>;
   bridgeConfig?: VercelBridgeConfig;
 }
 
@@ -107,11 +109,20 @@ export function createDefaultGuildData(guildId: string): GuildViennaData {
       antiLink: true,
       mentionSpam: true,
       inviteFilter: true,
+      antiPhishing: true,
+      antiPorn: true,
+      antiImageSpam: true,
+      autoEscalate: true,
+      allowedDomains: [],
+      blockedDomains: [],
       punishments: {
         antiSpam: 'timeout',
         antiLink: 'warn',
         mentionSpam: 'timeout',
         inviteFilter: 'warn',
+        antiPhishing: 'ban',
+        antiPorn: 'ban',
+        antiImageSpam: 'timeout',
       },
     },
   };
@@ -167,6 +178,7 @@ export const DEFAULT_STORE: PersistedStore = {
     },
   ],
   guilds: {},
+  structureSnapshots: {},
   bridgeConfig: {
     enabled: false,
     vercelAppUrl: (process.env.VERCEL_APP_URL ?? '').trim(),
@@ -213,6 +225,12 @@ export function loadStore(): PersistedStore {
         ? parsed.autoResponders
         : structuredClone(DEFAULT_STORE.autoResponders),
       guilds: parsed.guilds && typeof parsed.guilds === 'object' ? parsed.guilds : {},
+      structureSnapshots:
+        parsed.structureSnapshots &&
+        typeof parsed.structureSnapshots === 'object' &&
+        !Array.isArray(parsed.structureSnapshots)
+          ? parsed.structureSnapshots
+          : {},
       bridgeConfig: {
         ...DEFAULT_STORE.bridgeConfig!,
         ...(parsed.bridgeConfig ?? {}),
@@ -281,6 +299,12 @@ export function ensureGuildData(store: PersistedStore, guildId: string): GuildVi
     autoMod: {
       ...base.autoMod,
       ...(existing.autoMod ?? {}),
+      allowedDomains: Array.isArray(existing.autoMod?.allowedDomains)
+        ? existing.autoMod.allowedDomains
+        : [],
+      blockedDomains: Array.isArray(existing.autoMod?.blockedDomains)
+        ? existing.autoMod.blockedDomains
+        : [],
       punishments: {
         ...base.autoMod.punishments,
         ...(existing.autoMod?.punishments ?? {}),

@@ -195,6 +195,8 @@ export default function App() {
                 status={data.status}
                 settings={data.settings}
                 logs={data.logs}
+                structureSnapshots={data.structureSnapshots ?? {}}
+                onRefresh={fetchStatus}
                 onReconnect={handleReconnect}
                 reconnecting={reconnecting}
               />
@@ -211,6 +213,7 @@ export default function App() {
             )}
             {activeTab === 'moderation' && (
               <ModerationTab
+                status={data.status}
                 guildData={data.guildData}
                 onRefresh={fetchStatus}
               />

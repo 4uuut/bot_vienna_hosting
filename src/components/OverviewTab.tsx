@@ -1,12 +1,14 @@
 import { useState } from 'react';
 import type { FormEvent } from 'react';
-import { ExternalLink, Play, ShieldAlert, Terminal } from 'lucide-react';
-import type { ActivityLogEntry, BotSettings, BotStatusSnapshot } from '../types';
+import { Check, ChevronDown, ChevronRight, Copy, Download, ExternalLink, Folder, Hash, Play, RefreshCw, ShieldAlert, Terminal, Volume2 } from 'lucide-react';
+import type { ActivityLogEntry, BotSettings, BotStatusSnapshot, GuildStructureSnapshot } from '../types';
 
 interface OverviewTabProps {
   status: BotStatusSnapshot;
   settings: BotSettings;
   logs: ActivityLogEntry[];
+  structureSnapshots: Record<string, GuildStructureSnapshot>;
+  onRefresh: () => Promise<void>;
   onReconnect: () => void;
   reconnecting: boolean;
 }
@@ -53,6 +55,8 @@ export function OverviewTab({
   status,
   settings,
   logs,
+  structureSnapshots,
+  onRefresh,
   onReconnect,
   reconnecting,
 }: OverviewTabProps) {
@@ -64,6 +68,65 @@ export function OverviewTab({
     reply: string;
     isEmbed: boolean;
   } | null>(null);
+  const [expandedGuildId, setExpandedGuildId] = useState<string | null>(null);
+  const [scanningGuildId, setScanningGuildId] = useState<string | null>(null);
+  const [copiedId, setCopiedId] = useState<string | null>(null);
+  const [scanMessage, setScanMessage] = useState<string | null>(null);
+
+  const liveGuildIds = new Set(status.guilds.map((g) => g.id));
+  const combinedSnapshots: GuildStructureSnapshot[] = (() => {
+    const map = new Map<string, GuildStructureSnapshot>();
+    for (const snap of Object.values(structureSnapshots)) {
+      map.set(snap.guildId, snap);
+    }
+    for (const g of status.guilds) {
+      if (!map.has(g.id)) {
+        map.set(g.id, {
+          guildId: g.id,
+          guildName: g.name,
+          ownerId: g.ownerId ?? null,
+          memberCount: g.memberCount,
+          iconUrl: g.iconUrl,
+          scannedAt: g.lastScannedAt ?? Date.now(),
+          trigger: 'ready',
+          channels: g.channels,
+          roles: g.roles,
+        });
+      }
+    }
+    return [...map.values()].sort((a, b) => b.scannedAt - a.scannedAt);
+  })();
+
+  async function handleCopyText(key: string, text: string) {
+    try {
+      await navigator.clipboard.writeText(text);
+      setCopiedId(key);
+      setTimeout(() => setCopiedId((prev) => (prev === key ? null : prev)), 1800);
+    } catch {
+      // Clipboard API unavailable
+    }
+  }
+
+  async function handleRescanGuild(guildId: string) {
+    setScanningGuildId(guildId);
+    setScanMessage(null);
+    try {
+      const res = await fetch(`/api/bot/guilds/${guildId}/scan`, { method: 'POST' });
+      const data = await res.json();
+      if (!res.ok) {
+        setScanMessage(data.error ?? 'Gagal memindai server.');
+      } else {
+        setScanMessage(
+          `Struktur ${data.snapshot.guildName} diperbarui (${data.snapshot.channels.length} channel, ${data.snapshot.roles.length} role).`
+        );
+        await onRefresh();
+      }
+    } catch {
+      setScanMessage('Gagal menghubungi server untuk memindai.');
+    } finally {
+      setScanningGuildId(null);
+    }
+  }
 
   const stateMeta = getStateLabel(status.state);
 
@@ -283,6 +346,217 @@ export function OverviewTab({
           )}
         </section>
       </div>
+
+      {combinedSnapshots.length > 0 && (
+        <section className="rounded-xl border border-slate-800 bg-slate-900/60">
+          <div className="flex flex-col gap-2 border-b border-slate-800 px-6 py-4 sm:flex-row sm:items-center sm:justify-between">
+            <div>
+              <h2 className="text-base font-semibold text-slate-100">
+                Struktur Server Tersimpan (Auto-Scan)
+              </h2>
+              <p className="mt-0.5 text-xs text-slate-400">
+                Otomatis membaca kategori, channel, dan role setiap kali bot diundang atau saat struktur server berubah. Gunakan Salin/Unduh JSON saat update kode.
+              </p>
+            </div>
+            <span className="shrink-0 font-mono text-xs tabular-nums text-slate-400">
+              {combinedSnapshots.length} server
+            </span>
+          </div>
+
+          {scanMessage && (
+            <div className="border-b border-slate-800 bg-emerald-500/5 px-6 py-2.5 text-xs font-medium text-emerald-300">
+              {scanMessage}
+            </div>
+          )}
+
+          <div className="divide-y divide-slate-800">
+            {combinedSnapshots.map((snap) => {
+              const isOpen = expandedGuildId === snap.guildId;
+              const isLive = liveGuildIds.has(snap.guildId);
+              const categories = snap.channels.filter((c) => c.type === 'category');
+              const uncategorized = snap.channels.filter((c) => c.type !== 'category' && !c.parentId);
+              const exportJson = JSON.stringify(snap, null, 2);
+
+              return (
+                <div key={snap.guildId} className="px-6 py-4">
+                  <div className="flex flex-col gap-3 lg:flex-row lg:items-center lg:justify-between">
+                    <button
+                      type="button"
+                      onClick={() => setExpandedGuildId(isOpen ? null : snap.guildId)}
+                      className="flex min-w-0 items-center gap-3 text-left"
+                    >
+                      {isOpen ? (
+                        <ChevronDown className="h-4 w-4 shrink-0 text-slate-400" />
+                      ) : (
+                        <ChevronRight className="h-4 w-4 shrink-0 text-slate-400" />
+                      )}
+                      <div className="min-w-0">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <span className="truncate text-sm font-semibold text-slate-100">
+                            {snap.guildName}
+                          </span>
+                          <code className="rounded bg-slate-950 px-1.5 py-0.5 font-mono text-[11px] text-indigo-300">
+                            {snap.guildId}
+                          </code>
+                          {!isLive && (
+                            <span className="text-[11px] font-medium text-amber-400">
+                              (arsip)
+                            </span>
+                          )}
+                        </div>
+                        <p className="mt-0.5 text-xs text-slate-400 tabular-nums">
+                          {snap.memberCount} member · {categories.length} kategori · {snap.channels.length} channel · {snap.roles.length} role · pindai {formatClock(snap.scannedAt)}
+                        </p>
+                      </div>
+                    </button>
+
+                    <div className="flex shrink-0 flex-wrap items-center gap-2">
+                      {isLive && (
+                        <button
+                          type="button"
+                          disabled={scanningGuildId === snap.guildId}
+                          onClick={() => void handleRescanGuild(snap.guildId)}
+                          className="inline-flex items-center gap-1.5 rounded-lg border border-slate-700 bg-slate-950 px-3 py-1.5 text-xs font-medium text-slate-200 transition-colors hover:bg-slate-800 disabled:opacity-50"
+                        >
+                          <RefreshCw className={`h-3.5 w-3.5 ${scanningGuildId === snap.guildId ? 'animate-spin' : ''}`} />
+                          Scan Ulang
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        onClick={() => void handleCopyText(`json-${snap.guildId}`, exportJson)}
+                        className="inline-flex items-center gap-1.5 rounded-lg border border-slate-700 bg-slate-950 px-3 py-1.5 text-xs font-medium text-slate-200 transition-colors hover:bg-slate-800"
+                      >
+                        {copiedId === `json-${snap.guildId}` ? (
+                          <Check className="h-3.5 w-3.5 text-emerald-400" />
+                        ) : (
+                          <Copy className="h-3.5 w-3.5" />
+                        )}
+                        {copiedId === `json-${snap.guildId}` ? 'Disalin' : 'Salin JSON'}
+                      </button>
+                      <a
+                        href={`/api/bot/guilds/${snap.guildId}/structure/export`}
+                        className="inline-flex items-center gap-1.5 rounded-lg border border-slate-700 bg-slate-950 px-3 py-1.5 text-xs font-medium text-slate-200 transition-colors hover:bg-slate-800"
+                      >
+                        <Download className="h-3.5 w-3.5" />
+                        Unduh JSON
+                      </a>
+                    </div>
+                  </div>
+
+                  {isOpen && (
+                    <div className="mt-4 grid grid-cols-1 gap-4 lg:grid-cols-12">
+                      <div className="rounded-lg border border-slate-800 bg-slate-950/70 p-4 lg:col-span-7">
+                        <h3 className="text-xs font-semibold uppercase tracking-wide text-slate-400">
+                          Kategori &amp; Channel ({snap.channels.length})
+                        </h3>
+                        <div className="mt-3 max-h-80 space-y-3 overflow-y-auto pr-1 text-xs">
+                          {uncategorized.length > 0 && (
+                            <div>
+                              <p className="mb-1 font-medium text-slate-400">Tanpa Kategori</p>
+                              <ul className="space-y-1">
+                                {uncategorized.map((ch) => (
+                                  <li key={ch.id} className="flex items-center justify-between gap-2 rounded px-2 py-1 hover:bg-slate-900">
+                                    <span className="flex min-w-0 items-center gap-1.5 text-slate-200">
+                                      {ch.type === 'voice' ? <Volume2 className="h-3.5 w-3.5 shrink-0 text-slate-400" /> : <Hash className="h-3.5 w-3.5 shrink-0 text-slate-400" />}
+                                      <span className="truncate">{ch.name}</span>
+                                      {ch.nsfw && <span className="text-[10px] font-semibold text-rose-400">NSFW</span>}
+                                    </span>
+                                    <button
+                                      type="button"
+                                      onClick={() => void handleCopyText(ch.id, ch.id)}
+                                      className="shrink-0 font-mono text-[11px] text-indigo-300 hover:text-indigo-200"
+                                      title="Klik untuk salin ID"
+                                    >
+                                      {copiedId === ch.id ? 'Disalin' : ch.id}
+                                    </button>
+                                  </li>
+                                ))}
+                              </ul>
+                            </div>
+                          )}
+
+                          {categories.map((cat) => {
+                            const children = snap.channels.filter((c) => c.parentId === cat.id);
+                            return (
+                              <div key={cat.id}>
+                                <div className="mb-1 flex items-center justify-between gap-2">
+                                  <span className="flex items-center gap-1.5 font-semibold text-slate-300">
+                                    <Folder className="h-3.5 w-3.5 text-indigo-400" />
+                                    {cat.name}
+                                  </span>
+                                  <button
+                                    type="button"
+                                    onClick={() => void handleCopyText(cat.id, cat.id)}
+                                    className="font-mono text-[11px] text-slate-400 hover:text-indigo-300"
+                                  >
+                                    {copiedId === cat.id ? 'Disalin' : cat.id}
+                                  </button>
+                                </div>
+                                {children.length === 0 ? (
+                                  <p className="pl-5 text-[11px] text-slate-500">Kosong</p>
+                                ) : (
+                                  <ul className="space-y-1 pl-4">
+                                    {children.map((ch) => (
+                                      <li key={ch.id} className="flex items-center justify-between gap-2 rounded px-2 py-1 hover:bg-slate-900">
+                                        <span className="flex min-w-0 items-center gap-1.5 text-slate-200">
+                                          {ch.type === 'voice' ? <Volume2 className="h-3.5 w-3.5 shrink-0 text-slate-400" /> : <Hash className="h-3.5 w-3.5 shrink-0 text-slate-400" />}
+                                          <span className="truncate">{ch.name}</span>
+                                          {ch.nsfw && <span className="text-[10px] font-semibold text-rose-400">NSFW</span>}
+                                        </span>
+                                        <button
+                                          type="button"
+                                          onClick={() => void handleCopyText(ch.id, ch.id)}
+                                          className="shrink-0 font-mono text-[11px] text-indigo-300 hover:text-indigo-200"
+                                          title="Klik untuk salin ID"
+                                        >
+                                          {copiedId === ch.id ? 'Disalin' : ch.id}
+                                        </button>
+                                      </li>
+                                    ))}
+                                  </ul>
+                                )}
+                              </div>
+                            );
+                          })}
+                        </div>
+                      </div>
+
+                      <div className="rounded-lg border border-slate-800 bg-slate-950/70 p-4 lg:col-span-5">
+                        <h3 className="text-xs font-semibold uppercase tracking-wide text-slate-400">
+                          Daftar Role ({snap.roles.length})
+                        </h3>
+                        <ul className="mt-3 max-h-80 space-y-1 overflow-y-auto pr-1 text-xs">
+                          {snap.roles.map((role) => (
+                            <li key={role.id} className="flex items-center justify-between gap-2 rounded px-2 py-1 hover:bg-slate-900">
+                              <span className="flex min-w-0 items-center gap-2 text-slate-200">
+                                <span
+                                  className="h-2.5 w-2.5 shrink-0 rounded-full"
+                                  style={{ backgroundColor: role.color ?? '#64748b' }}
+                                />
+                                <span className="truncate">{role.name}</span>
+                                {role.managed && <span className="text-[10px] text-slate-500">bot</span>}
+                              </span>
+                              <button
+                                type="button"
+                                onClick={() => void handleCopyText(role.id, role.id)}
+                                className="shrink-0 font-mono text-[11px] text-indigo-300 hover:text-indigo-200"
+                                title="Klik untuk salin ID"
+                              >
+                                {copiedId === role.id ? 'Disalin' : role.id}
+                              </button>
+                            </li>
+                          ))}
+                        </ul>
+                      </div>
+                    </div>
+                  )}
+                </div>
+              );
+            })}
+          </div>
+        </section>
+      )}
 
       <section className="rounded-xl border border-slate-800 bg-slate-900/60">
         <div className="flex items-center justify-between border-b border-slate-800 px-6 py-4">

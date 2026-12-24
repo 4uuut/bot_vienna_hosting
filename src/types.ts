@@ -28,17 +28,54 @@ export type TicketType = 'purchase' | 'report' | 'question';
 
 export type PunishmentType = 'warn' | 'timeout' | 'kick' | 'ban';
 
-export type AutoModRuleKey = 'antiSpam' | 'antiLink' | 'mentionSpam' | 'inviteFilter';
+export type AutoModRuleKey =
+  | 'antiSpam'
+  | 'antiLink'
+  | 'mentionSpam'
+  | 'inviteFilter'
+  | 'antiPhishing'
+  | 'antiPorn'
+  | 'antiImageSpam';
+
+export type GuildStructureTrigger =
+  | 'ready'
+  | 'guild_join'
+  | 'manual'
+  | 'structure_change';
 
 export interface GuildChannelSummary {
   id: string;
   name: string;
   type: 'text' | 'category' | 'voice';
+  rawType?: 'text' | 'announcement' | 'category' | 'voice' | 'stage' | 'forum' | 'media';
+  parentId?: string | null;
+  parentName?: string | null;
+  position?: number;
+  nsfw?: boolean;
+  topic?: string;
 }
 
 export interface GuildRoleSummary {
   id: string;
   name: string;
+  position?: number;
+  color?: string;
+  hoist?: boolean;
+  managed?: boolean;
+  mentionable?: boolean;
+  memberCount?: number;
+}
+
+export interface GuildStructureSnapshot {
+  guildId: string;
+  guildName: string;
+  ownerId: string | null;
+  memberCount: number;
+  iconUrl: string | null;
+  scannedAt: number;
+  trigger: GuildStructureTrigger;
+  channels: GuildChannelSummary[];
+  roles: GuildRoleSummary[];
 }
 
 export interface GuildSummary {
@@ -46,6 +83,8 @@ export interface GuildSummary {
   name: string;
   memberCount: number;
   iconUrl: string | null;
+  ownerId?: string | null;
+  lastScannedAt?: number | null;
   channels: GuildChannelSummary[];
   roles: GuildRoleSummary[];
 }
@@ -169,6 +208,12 @@ export interface AutoModConfig {
   antiLink: boolean;
   mentionSpam: boolean;
   inviteFilter: boolean;
+  antiPhishing: boolean;
+  antiPorn: boolean;
+  antiImageSpam: boolean;
+  autoEscalate: boolean;
+  allowedDomains?: string[];
+  blockedDomains?: string[];
   punishments: Record<AutoModRuleKey, PunishmentType>;
 }
 
@@ -306,5 +351,6 @@ export interface DashboardPayload {
   autoResponders: AutoResponderRule[];
   logs: ActivityLogEntry[];
   guildData: GuildViennaData | null;
+  structureSnapshots?: Record<string, GuildStructureSnapshot>;
   bridgeStatus?: VercelBridgeStatus;
 }

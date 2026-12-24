@@ -14,13 +14,19 @@ import {
   REST,
   Routes,
 } from 'discord.js';
-import type { GuildMember } from 'discord.js';
+import type { Guild, GuildMember } from 'discord.js';
 import { buildViennaSlashCommands } from './bot/commands.ts';
+import { normalizeDomainList } from './bot/automod.ts';
+import {
+  buildGuildStructureSnapshot,
+  scanGuildStructure,
+} from './bot/guildScanner.ts';
 import {
   handleGuildMemberAdd,
   handleGuildMemberRemove,
   handleInteractionCreate,
   handleMessageCreate,
+  handleMessageUpdate,
   publishManualProductCard,
   refreshSavedPanelsOnStartup,
   resolveSellerMember,
@@ -77,6 +83,7 @@ import type {
   BotSettings,
   BotStatusSnapshot,
   CustomCommand,
+  GuildStructureTrigger,
   GuildSummary,
   GuildViennaData,
   LogCategory,
@@ -172,6 +179,52 @@ const runtimeCtx = {
   pushLog,
   getUptimeString: () => formatDuration(botReadyAt ? Date.now() - botReadyAt : Date.now() - SERVER_STARTED_AT),
 };
+
+const structureScanTimers = new Map<string, NodeJS.Timeout>();
+
+function isValidSnowflakeId(value: string): boolean {
+  return /^\d{15,25}$/.test(value);
+}
+
+async function performGuildStructureScan(
+  guild: Guild,
+  trigger: GuildStructureTrigger
+): Promise<ReturnType<typeof buildGuildStructureSnapshot>> {
+  const snapshot = await scanGuildStructure(guild, trigger);
+  store.structureSnapshots = store.structureSnapshots ?? {};
+  store.structureSnapshots[guild.id] = snapshot;
+  ensureGuildData(store, guild.id);
+  saveStore(store);
+  if (trigger === 'guild_join' || trigger === 'manual') {
+    pushLog(
+      'system',
+      trigger === 'guild_join'
+        ? `Server baru dipindai: ${guild.name}`
+        : `Struktur server dipindai: ${guild.name}`,
+      `${snapshot.channels.length} channel · ${snapshot.roles.length} role`
+    );
+    triggerAutoPushIfEnabled();
+  }
+  return snapshot;
+}
+
+function scheduleGuildStructureScan(guild: Guild, trigger: GuildStructureTrigger): void {
+  const existing = structureScanTimers.get(guild.id);
+  if (existing) clearTimeout(existing);
+  const timer = setTimeout(() => {
+    structureScanTimers.delete(guild.id);
+    void performGuildStructureScan(guild, trigger).catch(() => undefined);
+  }, 3000);
+  timer.unref?.();
+  structureScanTimers.set(guild.id, timer);
+}
+
+async function registerSlashCommandsForGuild(token: string, appId: string, guildId: string): Promise<void> {
+  const definitions = buildViennaSlashCommands().map((cmd) => cmd.toJSON());
+  const rest = new REST({ version: '10' }).setToken(token);
+  await rest.put(Routes.applicationGuildCommands(appId, guildId), { body: definitions });
+  pushLog('system', 'Guild slash command tersinkron', `${definitions.length} perintah Vienna aktif di server ${guildId}`);
+}
 
 async function registerSlashCommands(token: string, clientId: string): Promise<void> {
   const definitions = buildViennaSlashCommands().map((cmd) => cmd.toJSON());
@@ -289,6 +342,9 @@ async function startDiscordBotInternal(useBasicIntentsOnly: boolean): Promise<vo
     }
 
     await syncGuildInviteCache(readyClient);
+    for (const guild of readyClient.guilds.cache.values()) {
+      await performGuildStructureScan(guild, 'ready').catch(() => undefined);
+    }
     await refreshSavedPanelsOnStartup(readyClient, runtimeCtx);
   });
 
@@ -348,6 +404,66 @@ async function startDiscordBotInternal(useBasicIntentsOnly: boolean): Promise<vo
     void handleMessageCreate(nextClient, message, runtimeCtx);
   });
 
+  nextClient.on(Events.MessageUpdate, (_oldMsg, newMsg) => {
+    if (client !== nextClient) return;
+    if (newMsg.partial) {
+      void newMsg.fetch().then((full) => handleMessageUpdate(nextClient, full, runtimeCtx)).catch(() => undefined);
+      return;
+    }
+    void handleMessageUpdate(nextClient, newMsg, runtimeCtx);
+  });
+
+  nextClient.on(Events.GuildCreate, (guild) => {
+    if (client !== nextClient) return;
+    void (async () => {
+      await performGuildStructureScan(guild, 'guild_join');
+      const tokenVal = getTokenFromEnv();
+      const appId =
+        (process.env.DISCORD_APPLICATION_ID ?? '').trim() ||
+        DEFAULT_APPLICATION_ID ||
+        nextClient.user?.id ||
+        '';
+      if (tokenVal && appId && guild.id !== DEFAULT_GUILD_ID) {
+        await registerSlashCommandsForGuild(tokenVal, appId, guild.id).catch((err) => {
+          const msg = err instanceof Error ? err.message : 'Gagal sinkron perintah di server baru';
+          pushLog('error', `Sinkron perintah gagal (${guild.name})`, msg);
+        });
+      }
+      await syncGuildInviteCache(nextClient);
+    })();
+  });
+
+  nextClient.on(Events.ChannelCreate, (channel) => {
+    if (client !== nextClient) return;
+    if ('guild' in channel && channel.guild) {
+      scheduleGuildStructureScan(channel.guild, 'structure_change');
+    }
+  });
+  nextClient.on(Events.ChannelDelete, (channel) => {
+    if (client !== nextClient) return;
+    if ('guild' in channel && channel.guild) {
+      scheduleGuildStructureScan(channel.guild, 'structure_change');
+    }
+  });
+  nextClient.on(Events.ChannelUpdate, (_oldCh, newCh) => {
+    if (client !== nextClient) return;
+    if ('guild' in newCh && newCh.guild) {
+      scheduleGuildStructureScan(newCh.guild, 'structure_change');
+    }
+  });
+  nextClient.on(Events.GuildRoleCreate, (role) => {
+    if (client !== nextClient) return;
+    scheduleGuildStructureScan(role.guild, 'structure_change');
+  });
+  nextClient.on(Events.GuildRoleDelete, (role) => {
+    if (client !== nextClient) return;
+    scheduleGuildStructureScan(role.guild, 'structure_change');
+  });
+  nextClient.on(Events.GuildRoleUpdate, (_oldRole, newRole) => {
+    if (client !== nextClient) return;
+    scheduleGuildStructureScan(newRole.guild, 'structure_change');
+  });
+
   try {
     await nextClient.login(token);
   } catch (err) {
@@ -381,36 +497,20 @@ async function startDiscordBotInternal(useBasicIntentsOnly: boolean): Promise<vo
 
 function getGuildSummaries(): GuildSummary[] {
   if (!client?.isReady()) return [];
-  return client.guilds.cache.map((guild) => ({
-    id: guild.id,
-    name: guild.name,
-    memberCount: guild.memberCount,
-    iconUrl: guild.iconURL({ size: 128 }),
-    channels: guild.channels.cache
-      .filter(
-        (ch) =>
-          ch.type === ChannelType.GuildText ||
-          ch.type === ChannelType.GuildAnnouncement ||
-          ch.type === ChannelType.GuildCategory ||
-          ch.type === ChannelType.GuildVoice ||
-          ch.type === ChannelType.GuildStageVoice
-      )
-      .map((ch) => ({
-        id: ch.id,
-        name: ch.name,
-        type:
-          ch.type === ChannelType.GuildCategory
-            ? ('category' as const)
-            : ch.type === ChannelType.GuildVoice || ch.type === ChannelType.GuildStageVoice
-              ? ('voice' as const)
-              : ('text' as const),
-      }))
-      .slice(0, 80),
-    roles: guild.roles.cache
-      .filter((r) => r.id !== guild.roles.everyone.id)
-      .map((r) => ({ id: r.id, name: r.name }))
-      .slice(0, 60),
-  }));
+  return client.guilds.cache.map((guild) => {
+    const snap = buildGuildStructureSnapshot(guild, 'ready');
+    const saved = store.structureSnapshots?.[guild.id];
+    return {
+      id: guild.id,
+      name: guild.name,
+      memberCount: guild.memberCount,
+      iconUrl: guild.iconURL({ size: 128 }),
+      ownerId: snap.ownerId,
+      lastScannedAt: saved?.scannedAt ?? null,
+      channels: snap.channels,
+      roles: snap.roles,
+    };
+  });
 }
 
 function getPrimaryGuildId(): string {
@@ -685,9 +785,13 @@ app.get('/health', (_req: Request, res: Response) => {
 });
 
 app.get('/api/bot/status', (req: Request, res: Response) => {
-  const primaryGuildId = getPrimaryGuildId();
-  const guildData: GuildViennaData | null = primaryGuildId
-    ? ensureGuildData(store, primaryGuildId)
+  const requestedGuildId = typeof req.query.guildId === 'string' ? req.query.guildId.trim() : '';
+  const targetGuildId =
+    requestedGuildId && isValidSnowflakeId(requestedGuildId) && (client?.guilds.cache.has(requestedGuildId) || Object.prototype.hasOwnProperty.call(store.guilds, requestedGuildId))
+      ? requestedGuildId
+      : getPrimaryGuildId();
+  const guildData: GuildViennaData | null = targetGuildId
+    ? ensureGuildData(store, targetGuildId)
     : null;
 
   res.json({
@@ -697,8 +801,57 @@ app.get('/api/bot/status', (req: Request, res: Response) => {
     autoResponders: store.autoResponders,
     logs: activityLogs,
     guildData,
+    structureSnapshots: store.structureSnapshots ?? {},
     bridgeStatus: sanitizeBridgeStatus(store, resolveRequestOrigin(req)),
   });
+});
+
+app.get('/api/bot/guilds/structures', (_req: Request, res: Response) => {
+  const snapshots = Object.values(store.structureSnapshots ?? {}).sort(
+    (a, b) => b.scannedAt - a.scannedAt
+  );
+  const liveGuildIds = client?.isReady() ? [...client.guilds.cache.keys()] : [];
+  res.json({ snapshots, liveGuildIds });
+});
+
+app.post('/api/bot/guilds/:guildId/scan', async (req: Request, res: Response) => {
+  const guildId = String(req.params.guildId ?? '').trim();
+  if (!isValidSnowflakeId(guildId)) {
+    res.status(400).json({ error: 'Guild ID tidak valid.' });
+    return;
+  }
+  const guild = client?.isReady() ? client.guilds.cache.get(guildId) : undefined;
+  if (!guild) {
+    res.status(404).json({ error: 'Server tidak ditemukan atau bot sedang offline.' });
+    return;
+  }
+  try {
+    const snapshot = await performGuildStructureScan(guild, 'manual');
+    res.json({ snapshot });
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : 'Gagal memindai struktur server.';
+    res.status(500).json({ error: msg });
+  }
+});
+
+app.get('/api/bot/guilds/:guildId/structure/export', (req: Request, res: Response) => {
+  const guildId = String(req.params.guildId ?? '').trim();
+  if (!isValidSnowflakeId(guildId)) {
+    res.status(400).json({ error: 'Guild ID tidak valid.' });
+    return;
+  }
+  const savedMap = store.structureSnapshots ?? {};
+  const snapshot = Object.prototype.hasOwnProperty.call(savedMap, guildId)
+    ? savedMap[guildId]
+    : null;
+  if (!snapshot) {
+    res.status(404).json({ error: 'Snapshot struktur server belum tersedia. Silakan scan server dulu.' });
+    return;
+  }
+  res.setHeader('Content-Type', 'application/json; charset=utf-8');
+  res.setHeader('Content-Disposition', `attachment; filename="server-${guildId}-structure.json"`);
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.send(JSON.stringify(snapshot, null, 2));
 });
 
 app.put('/api/bot/settings', (req: Request, res: Response) => {
@@ -1267,22 +1420,44 @@ app.delete('/api/bot/products/:id', (req: Request, res: Response) => {
 });
 
 app.put('/api/bot/automod', (req: Request, res: Response) => {
-  const guildId = getPrimaryGuildId();
+  const body = req.body as Partial<AutoModConfig> & { guildId?: string };
+  const requestedGuildId = typeof body.guildId === 'string' ? body.guildId.trim() : '';
+  const guildId =
+    requestedGuildId && isValidSnowflakeId(requestedGuildId) && (client?.guilds.cache.has(requestedGuildId) || Object.prototype.hasOwnProperty.call(store.guilds, requestedGuildId))
+      ? requestedGuildId
+      : getPrimaryGuildId();
   if (!guildId) {
     res.status(400).json({ error: 'Belum ada Guild ID yang terdeteksi.' });
     return;
   }
 
   const gData = ensureGuildData(store, guildId);
-  const body = req.body as Partial<AutoModConfig>;
 
   if (typeof body.antiSpam === 'boolean') gData.autoMod.antiSpam = body.antiSpam;
   if (typeof body.antiLink === 'boolean') gData.autoMod.antiLink = body.antiLink;
   if (typeof body.mentionSpam === 'boolean') gData.autoMod.mentionSpam = body.mentionSpam;
   if (typeof body.inviteFilter === 'boolean') gData.autoMod.inviteFilter = body.inviteFilter;
+  if (typeof body.antiPhishing === 'boolean') gData.autoMod.antiPhishing = body.antiPhishing;
+  if (typeof body.antiPorn === 'boolean') gData.autoMod.antiPorn = body.antiPorn;
+  if (typeof body.antiImageSpam === 'boolean') gData.autoMod.antiImageSpam = body.antiImageSpam;
+  if (typeof body.autoEscalate === 'boolean') gData.autoMod.autoEscalate = body.autoEscalate;
+  if (body.allowedDomains !== undefined) {
+    gData.autoMod.allowedDomains = normalizeDomainList(body.allowedDomains);
+  }
+  if (body.blockedDomains !== undefined) {
+    gData.autoMod.blockedDomains = normalizeDomainList(body.blockedDomains);
+  }
 
   if (body.punishments && typeof body.punishments === 'object') {
-    const keys: AutoModRuleKey[] = ['antiSpam', 'antiLink', 'mentionSpam', 'inviteFilter'];
+    const keys: AutoModRuleKey[] = [
+      'antiSpam',
+      'antiLink',
+      'mentionSpam',
+      'inviteFilter',
+      'antiPhishing',
+      'antiPorn',
+      'antiImageSpam',
+    ];
     for (const key of keys) {
       const val = body.punishments[key];
       if (val && VALID_PUNISHMENTS.includes(val)) {
