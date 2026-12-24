@@ -27,9 +27,9 @@ const PRESET_SCRIPTS: Array<{
     label: 'Template Script Guard Sistem Linux Store',
     fileName: 'vienna-script-asli.txt',
     content: `# Preset Resmi Script Guard Sistem Linux Store (Welcome, Ticket Center, Payment Log & AutoMod)
-set: storeName = Aurevien Store
+set: storeName = Linux Store
 set: prefix = !
-set: activity = Watching | Aurevien Store 24/7
+set: activity = Watching | Linux Store 24/7
 
 # 1. Welcome Banner & Pesan
 set: welcomeTitle = 𝑾𝒆𝒍𝒄𝒐𝒎𝒆, {user}!\\nTo the Royal House Vallencourt.
@@ -51,13 +51,13 @@ set: paymentLogFooter = Pierre Store • Purchase Log • ✅ VERIFIED
 set: autoMod = antiSpam:timeout, antiLink:warn, mentionSpam:timeout, inviteFilter:warn`,
   },
   {
-    id: 'aurevien-full',
-    label: 'Paket Lengkap Aurevien Store',
-    fileName: 'aurevien-store-preset.txt',
-    content: `# Paket Konfigurasi Lengkap Guard Sistem Linux Store — Aurevien Store
-set: storeName = Aurevien Store
+    id: 'linux-store-full',
+    label: 'Paket Lengkap Linux Store',
+    fileName: 'linux-store-preset.txt',
+    content: `# Paket Konfigurasi Lengkap Guard Sistem Linux Store — Linux Store
+set: storeName = Linux Store
 set: prefix = !
-set: activity = Watching | Aurevien Store 24/7
+set: activity = Watching | Linux Store 24/7
 
 # Template Payment Log (/acc payment)
 set: paymentLogTitle = {store} — {ticket}
@@ -67,7 +67,7 @@ set: paymentLogFooter = Pierre Store • Purchase Log • ✅ VERIFIED
 # Custom Commands Toko
 !order | Panduan pemesanan produk | Untuk melakukan order, buka tiket **Buy** di panel tiket lalu tunggu admin mengirim invoice QRIS.
 !qris | Cara pembayaran QRIS | Pembayaran resmi hanya lewat QRIS dari command \`/qrist\` di dalam channel tiket Buy. Kirim bukti transfer lewat tombol **Submit Payment Proof**.
-!garansi | Ketentuan garansi layanan | Klaim garansi wajib menyertakan kode tiket (#kode) dan bukti Payment Log resmi dari Aurevien Store.
+!garansi | Ketentuan garansi layanan | Klaim garansi wajib menyertakan kode tiket (#kode) dan bukti Payment Log resmi dari Linux Store.
 !jam | Jam layanan admin | Bot online 24 jam penuh. Admin memproses transaksi & ACC pembayaran setiap hari pukul 08.00 - 23.00 WIB.
 
 # Auto-Reply Otomatis
@@ -78,8 +78,8 @@ auto: bayar | contains | Pembayaran dilakukan via QRIS di dalam tiket Buy, lalu 
     id: 'payment-log',
     label: 'Template Payment Log & QRIS',
     fileName: 'payment-log-preset.txt',
-    content: `# Template Purchase / Payment Log (Aurevien Store)
-set: storeName = Aurevien Store
+    content: `# Template Purchase / Payment Log (Linux Store)
+set: storeName = Linux Store
 set: paymentLogTitle = {store} — {ticket}
 set: paymentLogBody = **User**\\n└ » {user}\\n\\n**Item**\\n└ » {product}\\n\\n**Total**\\n└ » {amount}
 set: paymentLogFooter = Pierre Store • Purchase Log • ✅ VERIFIED
@@ -111,7 +111,7 @@ set: inviterTemplate = ୨୧ · ❀ **Welcome to {server}** ❀ · ୨୧\\n⌘
     content: `# Konfigurasi AutoMod & Perintah Keamanan Server
 set: autoMod = antiSpam:timeout, antiLink:warn, mentionSpam:timeout, inviteFilter:warn
 
-!scam | Peringatan keamanan transaksi | Waspada penipuan! Admin Aurevien tidak pernah DM duluan meminta transfer di luar channel tiket resmi.
+!scam | Peringatan keamanan transaksi | Waspada penipuan! Admin Linux Store tidak pernah DM duluan meminta transfer di luar channel tiket resmi.
 !verif | Panduan verifikasi member | Klik tombol **Verify** di panel verifikasi untuk mengatur nickname server Anda dan membuka semua channel.
 auto: rekber | contains | Transaksi hanya diproses melalui sistem tiket resmi server ini oleh admin berwenang.`,
   },
@@ -329,7 +329,7 @@ export function UpdateBundlePanel({ onRefresh }: UpdateBundlePanelProps) {
               Gunakan awalan <code className="text-indigo-300">set:</code> untuk mengatur Payment Log, Welcome, Tiket, Inviter, dan AutoMod (gunakan <code className="text-indigo-300">\n</code> untuk baris baru):
             </p>
             <pre className="mt-2 overflow-x-auto text-[11px] text-indigo-300">
-{`set: storeName = Aurevien Store
+{`set: storeName = Linux Store
 set: paymentLogTitle = {store} — {ticket}
 set: paymentLogBody = **User**\\n└ » {user}\\n\\n**Item**\\n└ » {product}\\n\\n**Total**\\n└ » {amount}
 set: paymentLogFooter = Pierre Store • Purchase Log • ✅ VERIFIED

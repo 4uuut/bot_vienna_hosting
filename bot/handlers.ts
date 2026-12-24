@@ -797,7 +797,7 @@ async function approveInvoicePayment(params: {
   );
 
   return {
-    content: `✅ Produk / Pembayaran Berhasil di-ACC!\n\nTerima kasih telah berbelanja di Aurevien Empire ♡\n\nPesanan **${inv.product}** (#${inv.ticketCode}) telah dikonfirmasi oleh <@${approverId}> (**${roleLabel}**). Silakan tekan **Close Ticket** jika pesanan sudah selesai.`,
+    content: `✅ Produk / Pembayaran Berhasil di-ACC!\n\nTerima kasih telah berbelanja di Linux Store ♡\n\nPesanan **${inv.product}** (#${inv.ticketCode}) telah dikonfirmasi oleh <@${approverId}> (**${roleLabel}**). Silakan tekan **Close Ticket** jika pesanan sudah selesai.`,
     closeRow,
   };
 }

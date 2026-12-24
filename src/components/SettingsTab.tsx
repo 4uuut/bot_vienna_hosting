@@ -174,7 +174,7 @@ export function SettingsTab({ settings, status, onRefresh }: SettingsTabProps) {
               maxLength={80}
               value={form.activityText}
               onChange={(e) => setForm({ ...form, activityText: e.target.value })}
-              placeholder="Aurevien Store 24/7"
+              placeholder="Linux Store 24/7"
               className="mt-1.5 w-full rounded-lg border border-slate-800 bg-slate-950 px-3.5 py-2 text-sm text-slate-100 focus:border-indigo-500 focus:outline-none"
             />
           </div>

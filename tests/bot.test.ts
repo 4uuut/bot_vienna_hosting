@@ -217,10 +217,10 @@ test('slash command definitions include store, ticket, verification, and moderat
 
 test('purchase log card uses Components V2 with optional banner and official Discord CDN check', () => {
   const withImage = buildPurchaseLogCard({
-    title: 'Aurevien Store — X6CV1',
+    title: 'Linux Store — X6CV1',
     body: '**User**\n└ » <@buyer-123>\n\n**Item**\n└ » Vienna Premium\n\n**Total**\n└ » Rp 4.500',
     imageUrl: 'https://cdn.discordapp.com/attachments/1/2/payment-log.gif',
-    storeName: 'Aurevien Store',
+    storeName: 'Linux Store',
     footer: 'Pierre Store • Purchase Log • ✅ VERIFIED',
   }).toJSON();
 
@@ -229,13 +229,13 @@ test('purchase log card uses Components V2 with optional banner and official Dis
     withImage.components.map((c: { type: number }) => c.type),
     [10, 14, 10, 12, 14, 10]
   );
-  assert.equal((withImage.components[0] as { content: string }).content, '## Aurevien Store — X6CV1');
+  assert.equal((withImage.components[0] as { content: string }).content, '## Linux Store — X6CV1');
   assert.equal((withImage.components[5] as { content: string }).content, '-# Pierre Store • Purchase Log • ✅ VERIFIED');
 
   const withoutImage = buildPurchaseLogCard({
-    title: 'Aurevien Store — X6CV2',
+    title: 'Linux Store — X6CV2',
     body: '**User**\n└ » <@buyer-123>',
-    storeName: 'Aurevien Store',
+    storeName: 'Linux Store',
     footer: 'Pierre Store • Purchase Log • ✅ VERIFIED',
   }).toJSON();
   assert.deepEqual(
@@ -1057,7 +1057,7 @@ test('/paymentlog posts exact Purchase Log Components V2 card and /panel ticket 
   assert.equal(sentPaylogs.length, 1);
   assert.equal(sentPaylogs[0].flags, MessageFlags.IsComponentsV2);
   const serialized = JSON.stringify(sentPaylogs[0].components);
-  assert.match(serialized, /Aurevien Store — DWGBM/);
+  assert.match(serialized, /Linux Store — DWGBM/);
   assert.match(serialized, /<@erik-id>/);
   assert.match(serialized, /Nitro 3Bulan/);
   assert.match(serialized, /Rp 40\.000/);

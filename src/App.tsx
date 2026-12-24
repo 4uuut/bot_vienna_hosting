@@ -141,7 +141,7 @@ export default function App() {
         <div className="mb-8 flex flex-col gap-2 sm:flex-row sm:items-end sm:justify-between">
           <div>
             <h1 className="text-2xl font-semibold tracking-tight text-slate-100 text-balance">
-              {data?.settings.storeName ?? 'Aurevien Store'} · Panel Bot Discord 24 Jam
+              {data?.settings.storeName ?? 'Linux Store'} · Panel Bot Discord 24 Jam
             </h1>
             <p className="mt-1 text-sm text-slate-400">
               Sistem tiket, verifikasi, pembayaran QRIS manual, welcome banner, pricelist, moderasi, dan AutoMod berjalan otomatis 24/7.
