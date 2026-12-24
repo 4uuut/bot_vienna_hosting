@@ -123,7 +123,7 @@ let reconnectAttempt = 0;
 let botStartChain: Promise<void> = Promise.resolve();
 
 function getTokenFromEnv(): string {
-  return (process.env.DISCORD_BOT_TOKEN || process.env.DISCORD_TOKEN || '').trim();
+  return (process.env.DISCORD_BOT_TOKEN || '').trim();
 }
 
 function mapActivityType(kind: ActivityKind): ActivityType {
@@ -299,7 +299,7 @@ async function startDiscordBotInternal(useBasicIntentsOnly: boolean): Promise<vo
   if (!token) {
     await destroyDiscordClient();
     botState = 'missing_token';
-    botError = 'Variabel lingkungan DISCORD_BOT_TOKEN (atau DISCORD_TOKEN) belum dikonfigurasi di Secrets.';
+    botError = 'Variabel lingkungan DISCORD_BOT_TOKEN belum dikonfigurasi di Secrets.';
     botReadyAt = null;
     return;
   }

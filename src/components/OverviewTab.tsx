@@ -203,7 +203,7 @@ export function OverviewTab({
                     lalu pilih menu <strong>Bot</strong> → <strong>Reset Token</strong> (penting jika token pernah terlihat di chat).
                   </li>
                   <li>
-                    Aktifkan <strong>Server Members Intent</strong>, <strong>Guild Invites</strong>, dan <strong>Message Content Intent</strong> di halaman Bot tersebut agar welcome, inviter, AutoMod, dan prefix command berjalan penuh.
+                    Aktifkan <strong>Server Members Intent</strong> dan <strong>Message Content Intent</strong> di halaman <strong>Bot → Privileged Gateway Intents</strong> agar welcome, inviter, AutoMod, dan prefix command berjalan penuh.
                   </li>
                   <li>
                     Simpan token baru ke variabel lingkungan <code className="rounded bg-slate-900 px-1.5 py-0.5 text-xs text-indigo-300">DISCORD_BOT_TOKEN</code> pada panel <strong>Settings → Secrets</strong>, lalu klik <strong>Reconnect Bot</strong>.

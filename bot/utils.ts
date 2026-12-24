@@ -273,7 +273,7 @@ export async function resolveImageOrPinterestUrl(raw: string): Promise<{
 
 export async function refreshDiscordCdnUrl(rawUrl: string): Promise<string | null> {
   if (!isAllowedDiscordCdnUrl(rawUrl)) return null;
-  const token = (process.env.DISCORD_BOT_TOKEN || process.env.DISCORD_TOKEN || '').trim();
+  const token = (process.env.DISCORD_BOT_TOKEN || '').trim();
   if (!token) return null;
 
   try {
